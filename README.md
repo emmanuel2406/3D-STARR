@@ -9,6 +9,26 @@ These directories are copies of upstream repositories, with their git history re
 | `MFIT/` | https://github.com/AlishKanani/MFIT | `4444336d95fe7e9a3bf440c96937831126c6a37f` (main) |
 | `accel-sim-framework/` | https://github.com/accel-sim/accel-sim-framework | `7ba54ded60c4ba0083410c37d22d719166acd6dc` (dev) |
 
+## Equation 1: refresh interval per layer
+
+Hotter DRAM cells leak charge faster, so a layer's refresh interval halves for every 10 °C
+above 85 °C:
+
+$$
+t_{\mathrm{REFI}}(T) = \frac{3.9\ \mu\mathrm{s}}{2^{k}}, \qquad
+k = \max\left(0, \left\lceil \frac{T - 85\,^{\circ}\mathrm{C}}{10\,^{\circ}\mathrm{C}} \right\rceil\right)
+$$
+
+| Layer temperature T | k | tREFI |
+|---|---|---|
+| ≤ 85 °C (e.g. 80 °C) | 0 | 3.9 µs |
+| 91 °C | 1 | 1.95 µs |
+| 97 °C | 2 | 0.975 µs |
+
+Strong rows follow this rule. Relaxed rows (KV cache) never refresh more often than a cap:
+they stay at 3.9 µs even when hot. The temperature T of each layer comes from MFIT; the
+resulting tREFI per layer is what the patched Accel-Sim simulates.
+
 ## Accel-Sim patch
 
 We extended Accel-Sim so its memory behaves like a 3D DRAM stack whose layers (or HBM stacks)
