@@ -57,6 +57,7 @@
 #include "gpgpusim_entrypoint.h"
 #include "option_parser.h"
 #include "trace_driven.h"
+#include "stack3d_placement.h"
 
 bool trace_shd_warp_t::handle_replay_region_exit() {
   if (!get_trywait_acquired()) {
@@ -348,7 +349,9 @@ bool trace_warp_inst_t::parse_from_trace_struct(
     std::bitset<WARP_SIZE> exec_mask(trace.mask);
     // TMA issues on uniform pipeline, so it will issue once even with full mask
     if (exec_mask.count() != 0) {
-      set_tma_access_addrs(trace.tma_memadd_info->addrs);
+      std::vector<uint64_t> tma_addrs = trace.tma_memadd_info->addrs;
+      for (auto &a : tma_addrs) a = tconfig->s3d(a);  // stack3d
+      set_tma_access_addrs(tma_addrs);
       // Set TMA mbar address and byte count
       set_tma_mbar_addr(trace.tma_mbar_addr);
       set_tma_byte_count(trace.tma_byte_count);
@@ -369,7 +372,7 @@ bool trace_warp_inst_t::parse_from_trace_struct(
   } else if (trace.memadd_info) {
     data_size = trace.memadd_info->width;
     for (unsigned i = 0; i < warp_size(); ++i)
-      set_addr(i, trace.memadd_info->addrs[i]);
+      set_addr(i, tconfig->s3d(trace.memadd_info->addrs[i]));  // stack3d
   }
 
   // handle special cases and fill memory space
@@ -873,6 +876,16 @@ void trace_warp_inst_t::parseSASSInstruction(
 trace_config::trace_config() {}
 
 void trace_config::reg_options(option_parser_t opp) {
+  // stack3d: tensor placement
+  option_parser_register(opp, "-stack3d_placement_file", OPT_CSTR,
+                         &stack3d_placement_file,
+                         "3D-STARR placement map (empty = off)", "");
+  option_parser_register(opp, "-stack3d_placement_dump", OPT_CSTR,
+                         &stack3d_placement_dump,
+                         "3D-STARR: write the realised placement to this file", "");
+  option_parser_register(opp, "-stack3d_phys_base", OPT_UINT64, &stack3d_phys_base,
+                         "3D-STARR: base of the simulated physical pool",
+                         "281474976710656");  // 1 << 48, above user VAs (~2^47)
   option_parser_register(opp, "-trace", OPT_CSTR, &g_traces_filename,
                          "traces kernel file"
                          "traces kernel file directory",
@@ -1179,4 +1192,15 @@ void trace_shader_core_ctx::issue_warp(register_set &warp,
   // delete warp_inst_t class here, it is not required anymore by gpgpu-sim
   // after issue
   delete pI;
+}
+
+// stack3d: tensor placement
+uint64_t trace_config::s3d(uint64_t a) const {
+  return stack3d ? stack3d->translate(a) : a;
+}
+
+void trace_config::init_stack3d(const memory_config *mc) {
+  if (stack3d_placement_file && *stack3d_placement_file)
+    stack3d = new stack3d_placement(stack3d_placement_file, mc, stack3d_phys_base,
+                                    stack3d_placement_dump);
 }

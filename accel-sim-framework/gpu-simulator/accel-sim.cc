@@ -1,5 +1,6 @@
 #include "accel-sim.h"
 #include "accelsim_version.h"
+#include "stack3d_placement.h"  // stack3d
 
 accel_sim_framework::accel_sim_framework(std::string config_file,
                                           std::string trace_file) {
@@ -87,6 +88,7 @@ void accel_sim_framework::simulation_loop() {
       break;
     }
   }
+  if (tconfig.stack3d) tconfig.stack3d->print_stats(stdout);  // stack3d
 }
 
 void accel_sim_framework::parse_commandlist() {
@@ -100,7 +102,16 @@ void accel_sim_framework::parse_commandlist() {
       tracer.parse_memcpy_info(commandlist[commandlist_index].command_string, addre, Bcount);
       std::cout << "launching memcpy command : "
                 << commandlist[commandlist_index].command_string << std::endl;
-      m_gpgpu_sim->perf_memcpy_to_gpu(addre, Bcount);
+      if (!tconfig.stack3d) {
+        m_gpgpu_sim->perf_memcpy_to_gpu(addre, Bcount);
+      } else {  // stack3d: translate chunk by chunk
+        const size_t g = tconfig.stack3d->chunk_bytes();
+        for (size_t a = addre; a < addre + Bcount;) {
+          const size_t n = std::min(addre + Bcount, (a & ~(g - 1)) + g) - a;
+          m_gpgpu_sim->perf_memcpy_to_gpu(tconfig.s3d(a), n);
+          a += n;
+        }
+      }
       commandlist_index++;
     } else if (commandlist[commandlist_index].m_type == command_type::kernel_launch) {
       // Read trace header info for window_size number of kernels
@@ -221,6 +232,9 @@ gpgpu_sim *accel_sim_framework::gpgpu_trace_sim_init_perf_model(
 
   m_gpgpu_context->the_gpgpusim->g_the_gpu = new trace_gpgpu_sim(
       *(m_gpgpu_context->the_gpgpusim->g_the_gpu_config), m_gpgpu_context);
+
+  m_config->init_stack3d(  // stack3d
+      m_gpgpu_context->the_gpgpusim->g_the_gpu->getMemoryConfig());
 
   m_gpgpu_context->the_gpgpusim->g_stream_manager =
       new stream_manager((m_gpgpu_context->the_gpgpusim->g_the_gpu),

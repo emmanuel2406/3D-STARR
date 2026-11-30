@@ -1,0 +1,128 @@
+diff --git a/accel-sim-framework/gpu-simulator/accel-sim.cc b/accel-sim-framework/gpu-simulator/accel-sim.cc
+index c709f4b..d400a78 100644
+--- a/accel-sim-framework/gpu-simulator/accel-sim.cc
++++ b/accel-sim-framework/gpu-simulator/accel-sim.cc
+@@ -87,6 +87,7 @@ void accel_sim_framework::simulation_loop() {
+       break;
+     }
+   }
++  if (tconfig.stack3d) tconfig.stack3d->print_stats(stdout);  // stack3d
+ }
+ 
+ void accel_sim_framework::parse_commandlist() {
+@@ -100,7 +101,16 @@ void accel_sim_framework::parse_commandlist() {
+       tracer.parse_memcpy_info(commandlist[commandlist_index].command_string, addre, Bcount);
+       std::cout << "launching memcpy command : "
+                 << commandlist[commandlist_index].command_string << std::endl;
+-      m_gpgpu_sim->perf_memcpy_to_gpu(addre, Bcount);
++      if (!tconfig.stack3d) {
++        m_gpgpu_sim->perf_memcpy_to_gpu(addre, Bcount);
++      } else {  // stack3d: translate chunk by chunk
++        const size_t g = tconfig.stack3d->chunk_bytes();
++        for (size_t a = addre; a < addre + Bcount;) {
++          const size_t n = std::min(addre + Bcount, (a & ~(g - 1)) + g) - a;
++          m_gpgpu_sim->perf_memcpy_to_gpu(tconfig.s3d(a), n);
++          a += n;
++        }
++      }
+       commandlist_index++;
+     } else if (commandlist[commandlist_index].m_type == command_type::kernel_launch) {
+       // Read trace header info for window_size number of kernels
+@@ -222,6 +232,9 @@ gpgpu_sim *accel_sim_framework::gpgpu_trace_sim_init_perf_model(
+   m_gpgpu_context->the_gpgpusim->g_the_gpu = new trace_gpgpu_sim(
+       *(m_gpgpu_context->the_gpgpusim->g_the_gpu_config), m_gpgpu_context);
+ 
++  m_config->init_stack3d(  // stack3d
++      m_gpgpu_context->the_gpgpusim->g_the_gpu->getMemoryConfig());
++
+   m_gpgpu_context->the_gpgpusim->g_stream_manager =
+       new stream_manager((m_gpgpu_context->the_gpgpusim->g_the_gpu),
+                          m_gpgpu_context->func_sim->g_cuda_launch_blocking);
+diff --git a/accel-sim-framework/gpu-simulator/trace-driven/trace_driven.cc b/accel-sim-framework/gpu-simulator/trace-driven/trace_driven.cc
+index 4b070ed..144cf0e 100644
+--- a/accel-sim-framework/gpu-simulator/trace-driven/trace_driven.cc
++++ b/accel-sim-framework/gpu-simulator/trace-driven/trace_driven.cc
+@@ -57,6 +57,7 @@
+ #include "gpgpusim_entrypoint.h"
+ #include "option_parser.h"
+ #include "trace_driven.h"
++#include "stack3d_placement.h"
+ 
+ bool trace_shd_warp_t::handle_replay_region_exit() {
+   if (!get_trywait_acquired()) {
+@@ -348,7 +349,9 @@ bool trace_warp_inst_t::parse_from_trace_struct(
+     std::bitset<WARP_SIZE> exec_mask(trace.mask);
+     // TMA issues on uniform pipeline, so it will issue once even with full mask
+     if (exec_mask.count() != 0) {
+-      set_tma_access_addrs(trace.tma_memadd_info->addrs);
++      std::vector<uint64_t> tma_addrs = trace.tma_memadd_info->addrs;
++      for (auto &a : tma_addrs) a = tconfig->s3d(a);  // stack3d
++      set_tma_access_addrs(tma_addrs);
+       // Set TMA mbar address and byte count
+       set_tma_mbar_addr(trace.tma_mbar_addr);
+       set_tma_byte_count(trace.tma_byte_count);
+@@ -369,7 +372,7 @@ bool trace_warp_inst_t::parse_from_trace_struct(
+   } else if (trace.memadd_info) {
+     data_size = trace.memadd_info->width;
+     for (unsigned i = 0; i < warp_size(); ++i)
+-      set_addr(i, trace.memadd_info->addrs[i]);
++      set_addr(i, tconfig->s3d(trace.memadd_info->addrs[i]));  // stack3d
+   }
+ 
+   // handle special cases and fill memory space
+@@ -873,6 +876,16 @@ void trace_warp_inst_t::parseSASSInstruction(
+ trace_config::trace_config() {}
+ 
+ void trace_config::reg_options(option_parser_t opp) {
++  // stack3d: tensor placement
++  option_parser_register(opp, "-stack3d_placement_file", OPT_CSTR,
++                         &stack3d_placement_file,
++                         "3D-STARR placement map (empty = off)", "");
++  option_parser_register(opp, "-stack3d_placement_dump", OPT_CSTR,
++                         &stack3d_placement_dump,
++                         "3D-STARR: write the realised placement to this file", "");
++  option_parser_register(opp, "-stack3d_phys_base", OPT_UINT64, &stack3d_phys_base,
++                         "3D-STARR: base of the simulated physical pool",
++                         "17592186044416");  // 1 << 44
+   option_parser_register(opp, "-trace", OPT_CSTR, &g_traces_filename,
+                          "traces kernel file"
+                          "traces kernel file directory",
+@@ -1180,3 +1193,14 @@ void trace_shader_core_ctx::issue_warp(register_set &warp,
+   // after issue
+   delete pI;
+ }
++
++// stack3d: tensor placement
++uint64_t trace_config::s3d(uint64_t a) const {
++  return stack3d ? stack3d->translate(a) : a;
++}
++
++void trace_config::init_stack3d(const memory_config *mc) {
++  if (stack3d_placement_file && *stack3d_placement_file)
++    stack3d = new stack3d_placement(stack3d_placement_file, mc, stack3d_phys_base,
++                                    stack3d_placement_dump);
++}
+diff --git a/accel-sim-framework/gpu-simulator/trace-driven/trace_driven.h b/accel-sim-framework/gpu-simulator/trace-driven/trace_driven.h
+index b340e08..163ef3c 100644
+--- a/accel-sim-framework/gpu-simulator/trace-driven/trace_driven.h
++++ b/accel-sim-framework/gpu-simulator/trace-driven/trace_driven.h
+@@ -132,6 +132,10 @@ class trace_config {
+   void parse_config();
+   void reg_options(option_parser_t opp);
+   char *get_traces_filename() { return g_traces_filename; }
++  // stack3d: tensor placement (null = off)
++  void init_stack3d(const class memory_config *mc);
++  uint64_t s3d(uint64_t a) const;
++  class stack3d_placement *stack3d = nullptr;
+ 
+  private:
+   unsigned int_latency, fp_latency, dp_latency, sfu_latency, tensor_latency;
+@@ -140,6 +144,8 @@ class trace_config {
+   unsigned specialized_unit_initiation[SPECIALIZED_UNIT_NUM];
+ 
+   char *g_traces_filename;
++  char *stack3d_placement_file, *stack3d_placement_dump;  // stack3d
++  unsigned long long stack3d_phys_base;                   // stack3d
+   char *trace_opcode_latency_initiation_int;
+   char *trace_opcode_latency_initiation_sp;
+   char *trace_opcode_latency_initiation_dp;
