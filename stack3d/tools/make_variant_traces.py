@@ -204,7 +204,7 @@ class InstLine:
             self.addrs = []
 
     def is_read(self):
-        return self.opcode.startswith(("LDG", "LD.", "UTMALDG", "UBLKCP"))
+        return self.opcode.startswith(("LDG", "LD.", "UTMALDG", "UBLKCP"))  # LDGSTS too
 
     def is_write(self):
         return self.opcode.startswith(("STG", "ST.", "UTMASTG", "UTMAREDG", "UBLKRED", "RED", "ATOM"))
@@ -378,40 +378,81 @@ def cmd_truncate(a):
     write_kernelslist(a.out, entries)
 
 
+MEM_LINE = re.compile(r" (LDGSTS|LDG|STG|UTMALDG|UTMASTG|UTMAREDG|UBLKCP|UBLKRED|RED|ATOMG|LD|ST)[. ]")
+
+
+def iter_mem_lines(path):
+    """Only memory instructions, pre-filtered with grep (much faster than Python)."""
+    src = tracez_to_traceg(path) if path.endswith(".tracez") else None
+    if src is None and path.endswith(".xz"):
+        p1 = subprocess.Popen(["xz", "-dc", path], stdout=subprocess.PIPE)
+        p2 = subprocess.Popen(["grep", "-E", MEM_LINE.pattern], stdin=p1.stdout,
+                              stdout=subprocess.PIPE, text=True, errors="replace")
+    else:
+        p2 = subprocess.Popen(["grep", "-E", MEM_LINE.pattern, src or path],
+                              stdout=subprocess.PIPE, text=True, errors="replace")
+    for line in p2.stdout:
+        yield line.strip()
+    p2.wait()
+
+
 def cmd_ranges(a):
+    """Classify fixed-size regions of global memory by who reads/writes them.
+
+    weights   : never written in the trace, read by --weight-kernels (GEMMs)
+    global_kv : written by --kv-writer kernels (vLLM reshape_and_cache) and read
+                by --kv-reader kernels (flash attention)
+    other     : everything else (activations, scratch)
+    Test-only heuristic; step 4 produces the real ranges.csv."""
     region = a.region_mb << 20
-    reads, writes = defaultdict(int), defaultdict(int)
-    gemv_reads = defaultdict(int)
+    writes = defaultdict(int)
+    w_reads, kv_w, kv_r = defaultdict(int), defaultdict(int), defaultdict(int)
+    seen = set()
     for item in read_kernelslist(a.trace_dir):
         if item[0] != "kernel":
             continue
         path = os.path.join(a.trace_dir, item[1])
         hdr, info = read_header(path)
+        name = info.get("name", "")
         v, li = info.get("version", 4), info.get("lineinfo", 0)
-        is_gemv = bool(re.search(a.weight_kernels, info.get("name", ""), re.I))
-        for _, s in iter_inst_lines(path):
+        is_w = bool(re.search(a.weight_kernels, name, re.I))
+        is_kvw = bool(re.search(a.kv_writer, name, re.I))
+        is_kvr = bool(re.search(a.kv_reader, name, re.I))
+        for s in iter_mem_lines(path):
             try:
                 il = InstLine(s, v, li)
             except (ValueError, IndexError):
                 continue
-            if not il.addrs or not (il.is_read() or il.is_write()):
+            if not il.addrs:
                 continue
-            for x in il.addrs:
-                r = x // region
-                if il.is_read():
-                    reads[r] += 1
-                    if is_gemv:
-                        gemv_reads[r] += 1
-                else:
+            rd, wr = il.is_read(), il.is_write()
+            if not (rd or wr):
+                continue
+            for r in {x // region for x in (il.addrs[0], il.addrs[-1])}:
+                seen.add(r)
+                if wr:
                     writes[r] += 1
-    regions = sorted(set(reads) | set(writes))
+                    if is_kvw:
+                        kv_w[r] += 1
+                if rd:
+                    if is_w:
+                        w_reads[r] += 1
+                    if is_kvr:
+                        kv_r[r] += 1
+    counts = defaultdict(int)
     with open(a.out, "w") as f:
         f.write("start_hex,end_hex,class,tensor_name\n")
-        for r in regions:
-            cls = "weights" if (r not in writes and gemv_reads.get(r, 0) > 0) else "other"
+        for r in sorted(seen):
+            if kv_w.get(r) and kv_r.get(r):
+                cls = "global_kv"
+            elif r not in writes and w_reads.get(r):
+                cls = "weights"
+            else:
+                cls = "other"
+            counts[cls] += 1
             f.write(f"{r * region:x},{(r + 1) * region:x},{cls},region_{r:x}\n")
-    n_w = sum(1 for r in regions if r not in writes and gemv_reads.get(r, 0))
-    print(f"{len(regions)} regions of {a.region_mb} MiB, {n_w} classified weights")
+    print(f"{len(seen)} regions of {a.region_mb} MiB: " +
+          ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
 
 
 def main(argv=None):
@@ -432,6 +473,8 @@ def main(argv=None):
     s = sp.add_parser("ranges"); s.add_argument("trace_dir"); s.add_argument("--out", required=True)
     s.add_argument("--region-mb", type=int, default=2)
     s.add_argument("--weight-kernels", default="nvjet|gemv|gemm|matmul")
+    s.add_argument("--kv-writer", default="reshape_and_cache")
+    s.add_argument("--kv-reader", default="FlashAttn|flash|attention")
     a = p.parse_args(argv)
     {"inspect": cmd_inspect, "stream": cmd_stream, "truncate": cmd_truncate,
      "ranges": cmd_ranges}[a.cmd](a)

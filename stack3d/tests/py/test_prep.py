@@ -172,3 +172,30 @@ def test_placement_map_shares(files):
     assert by_cls["other"] == ["*"]
     conf = read(files, "stack3d.config")
     assert "-gpgpu_simple_dram_model 0" in conf and "-gpgpu_n_chiplet_partition 1" in conf
+
+
+# collect_results energy model
+def test_energy_model_eq5(tmp_path):
+    import collect_results as cr
+    log = tmp_path / "sim.log"
+    lines = []
+    for c in range(4):
+        lines.append(f"DRAM[{c}]: 16 bks, busW=8 BL=4 CL=19, ")
+        lines.append("tRRD=6 tCCD=1, tRCD=19 tRAS=45 tRP=19 tRC=50")
+        lines.append(f"n_cmd=3106000 n_nop=1 n_act=1000 n_pre=1000 n_ref_event=0 n_req=10 "
+                     f"n_rd=1000 n_rd_L2_A=0 n_write=0 n_wr_bk=0 bw_util=0.1")
+        lines.append(f"STACK3D_REF ch={c} layer={c // 2} nbk=16 n_cmd=3106000 n_ref={100 * (c + 1)} "
+                     f"ref_bank_busy=0 ref_wait=0 ref_blocked_cmds=0 n_rd=1000 n_rd_L2_A=0 "
+                     f"n_wr=0 n_wr_WB=0 atom=32")
+    lines.append("GPGPU-Sim: *** exit detected ***")
+    log.write_text("\n".join(lines) + "\n")
+    r = cr.parse_log(str(log), 2, "block")
+    e = cr.dram_energy(r, 2, "block", 3106.0)
+    p = cr.DEFAULT_ENERGY
+    e_ref = p["idd5b_minus_idd3n_a"] * p["vdd"] * p["trfc_ns"] * 1e-9   # Eq 5, one REF
+    assert e["ref"] == pytest.approx([(100 + 200) * e_ref, (300 + 400) * e_ref])
+    assert e["time_s"] == pytest.approx([1e-3, 1e-3])                     # 3106000 cyc @ 3106 MHz
+    assert e["bg"][0] == pytest.approx(2 * p["idd3n_a"] * p["vdd"] * 1e-3)
+    assert e["act"][0] == pytest.approx(2 * 1000 * p["e_act_pre_j"])
+    assert e["rw"][0] == pytest.approx(2 * 1000 * 32 * 8 * p["e_rw_per_bit_j"])
+    assert r["bytes_layer"] == [2 * 1000 * 32, 2 * 1000 * 32]

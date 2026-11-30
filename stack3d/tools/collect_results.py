@@ -114,6 +114,46 @@ def parse_log(path, n_layers=4, map_spec="block", n_mem_per_ctrlr=1):
     return res
 
 
+# ---------------------------------------------------------------- energy model
+# Per-channel DRAM energy from simulator counters. The numbers are PLACEHOLDERS
+# of HBM2/HBM3 magnitude (O'Connor et al. MICRO'17 for ACT and access energy;
+# Eq 5 of the workflow for refresh). Comparisons between scenarios depend on
+# the counters (n_ref, n_act, bytes), not on these constants, except for how
+# refresh trades against background power. Override with --energy-params.
+DEFAULT_ENERGY = {
+    "vdd": 1.1,                 # V
+    "idd3n_a": 0.10,            # A per channel, active standby (background)
+    "idd5b_minus_idd3n_a": 0.25,  # A per channel during an all-bank REF (Eq 5)
+    "trfc_ns": 280.0,           # ns per all-bank REF (Eq 5)
+    "e_act_pre_j": 0.909e-9,    # J per ACT+PRE pair
+    "e_rw_per_bit_j": 3.0e-12,  # J per bit read or written (core + IO)
+}
+
+
+def dram_energy(r, n_layers, map_spec, dram_mhz, params=None):
+    """Per-domain energy [J] split into background, activate, read/write, refresh."""
+    p = dict(DEFAULT_ENERGY, **(params or {}))
+    lm = layer_map(map_spec, r["n_mem"], n_layers)
+    out = {k: [0.0] * n_layers for k in ("bg", "act", "rw", "ref", "time_s")}
+    for c, d in r["dram"].items():
+        l = lm[c]
+        t = d.get("n_cmd", 0) / (dram_mhz * 1e6)
+        atom = d["BL"] * d["busW"]
+        bits = (d.get("n_rd", 0) + d.get("n_rd_L2_A", 0) + d.get("n_write", 0) +
+                d.get("n_wr_bk", 0)) * atom * 8
+        n_ref = r["ref"].get(c, {}).get("n_ref", 0)
+        out["bg"][l] += p["idd3n_a"] * p["vdd"] * t
+        out["act"][l] += d.get("n_act", 0) * p["e_act_pre_j"]
+        out["rw"][l] += bits * p["e_rw_per_bit_j"]
+        out["ref"][l] += n_ref * p["idd5b_minus_idd3n_a"] * p["vdd"] * p["trfc_ns"] * 1e-9
+        out["time_s"][l] = max(out["time_s"][l], t)
+    out["total"] = [out["bg"][l] + out["act"][l] + out["rw"][l] + out["ref"][l]
+                    for l in range(n_layers)]
+    out["power_w"] = [out["total"][l] / out["time_s"][l] if out["time_s"][l] else 0.0
+                      for l in range(n_layers)]
+    return out
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -121,7 +161,14 @@ def main(argv=None):
     p.add_argument("--n-layers", type=int, default=4)
     p.add_argument("--layer-map", default="block")
     p.add_argument("--csv")
+    p.add_argument("--dram-mhz", type=float, default=3106.0,
+                   help="4th field of -gpgpu_clock_domains (H200: 3106)")
+    p.add_argument("--energy-params", help="JSON file overriding DEFAULT_ENERGY")
     a = p.parse_args(argv)
+    params = None
+    if a.energy_params:
+        import json
+        params = json.load(open(a.energy_params))
     rows = []
     for path in a.logs:
         r = parse_log(path, a.n_layers, a.layer_map)
@@ -136,6 +183,13 @@ def main(argv=None):
             row[f"n_ref_L{l}"] = r["n_ref_layer"][l]
         if r["placement"]:
             row["translated"], row["identity"], row["chunk"] = r["placement"]
+        if r["n_mem"]:
+            e = dram_energy(r, a.n_layers, a.layer_map, a.dram_mhz, params)
+            row["E_total_uJ"] = round(sum(e["total"]) * 1e6, 3)
+            row["E_ref_uJ"] = round(sum(e["ref"]) * 1e6, 3)
+            for l in range(a.n_layers):
+                row[f"E_ref_L{l}_uJ"] = round(e["ref"][l] * 1e6, 4)
+                row[f"P_L{l}_W"] = round(e["power_w"][l], 4)
         rows.append(row)
     keys = []
     for row in rows:
