@@ -11,7 +11,7 @@
 #SBATCH --account=kempner_undergrads
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=15
-#SBATCH --mem=190G
+#SBATCH --mem=180G
 #SBATCH --time=10:00:00
 #SBATCH --output=/n/netscratch/kdbrantley_lab/Lab/erassou/scrap/3D-STARR-build/slurm-%j.out
 
