@@ -900,7 +900,7 @@ ones for an LLM-decode memory study:
 
 | Set | Kernels | Size | Use |
 |---|---|---|---|
-| `H200/inference_llama_3.1_8b.sh/256_255_1` | 30 | 1.1 GB | **main test trace** (decode-dominated, batch 1) |
+| `H200/inference_llama_3.1_8b.sh/256_255_1` | 30 | 1.1 GB | **main test trace**. Despite the name, the 30 kernels are 3 layers of a ~256-token **prefill** (rotary over 255 tokens, GEMM M = 256), not decode |
 | `H200/inference_qwen25_7b.sh/256_255_1` | 30 | 1.5 GB | second model, same shape, cross-check |
 | `H200/inference_deepseek_r1.sh/256_255_1` | 30 | 1.1 GB | optional |
 
@@ -930,7 +930,7 @@ live in `stack3d/tools/make_variant_traces.py`, and each one is deterministic.
 2. **`truncate`.** Keeps the first N thread blocks (`#BEGIN_TB … #END_TB`) of chosen kernels
    (picked by name regex, e.g. `gemv|gemm|flash`) and rewrites `kernelslist.g` with those
    kernels and their memcpys. It handles `.traceg.xz` the same way `trace_parser.cc:626`
-   does. This gives tier-1 runs of about a minute that still contain real Llama decode
+   does. This gives tier-1 runs of about a minute that still contain real Llama (prefill)
    access patterns.
 3. **`stream`.** A synthetic DRAM-bound kernel built from **templates copied out of the real
    trace**:
@@ -1035,7 +1035,7 @@ to fall. The even stagger (seed 0) is the default because it is the least noisy.
 | ID | Gate (from the PDF) | Setup | Pass if |
 |---|---|---|---|
 | G1 | Unchanged = Lab 6 cycles | your Lab 6 traces and config, patched build, everything off | 19,150 / 33,763 cycles reproduced exactly |
-| G2 | Refresh off = identical | full `H200/inference_llama_3.1_8b.sh/256_255_1`, decode kernels only | as S1 |
+| G2 | Refresh off = identical | full `H200/inference_llama_3.1_8b.sh/256_255_1` (prefill kernels) | as S1 |
 | G3 | A, refresh off = default | as S3 on the full set | as S3 |
 | G4 | Bytes per channel group = placement split | placements B–F with `ranges_from_trace` ranges | as S9, for each class's ranges |
 | G5 | Kernel ranking matches Nsight (Lab 2) | patched, everything off | Spearman ρ ≥ 0.9 between simulated and Nsight per-kernel time (only if Nsight data exists for that trace) |
@@ -1131,3 +1131,121 @@ That is 18 jobs, plus N seeds if S13 says the results are phase-sensitive. One
    `cuMemCreate`/`cuMemMap` virtual memory API, which today hides channel placement. The
    simulator result is "what if the runtime could choose layers", which is the claim the
    report should make.
+
+---
+
+## 14. Implementation status (branch `accel-sim-patch`)
+
+### 14.1 What was built and where it differs from §1–§13
+
+| Item | Design said | Built |
+|---|---|---|
+| Core logic | inside `stack3d.cc` | a separate header-only `stack3d_core.h` (layer map, REF streams, smooth weighted round-robin, frame allocator, chunk probe), shared by GPGPU-Sim, Accel-Sim and the unit tests |
+| Physical pool base | `1<<44` | **`1<<48`**. Real GPU virtual addresses (`0x7a…`, `0x7f…`) are about 2^47, so `1<<44` would overlap them and every placement run would abort |
+| Stats line | `fprintf` in `dram_t::print` | `dram_t::refresh_print()` in `stack3d_dram.cc`; `dram.cc` only calls it |
+| GPGPU-Sim hook size | ~14 lines | 20 added, 4 changed, in 5 files (`stack3d/gpgpu-sim/hooks.patch`) |
+| Accel-Sim hook size | ~15 lines | 47 added, 3 changed, in 3 files (mostly option registration and the memcpy loop; `stack3d/accel-sim/hooks.patch`) |
+| Trace format | `.traceg[.xz]` | the v2.0.1 traces are **`.tracez`** (zstd). The simulator reads them natively. `make_variant_traces.py` converts them with Accel-Sim's own `traceDsm`, built into `3D-STARR-build/tools/` |
+| Hopper addresses | LD/ST only | TMA (`UTMALDG`) and `LDGSTS` (cp.async; flash attention reads the KV cache this way) are parsed too |
+| Test refresh times | real | the S4–S7 stream tests scale tREFI and tRFC down 4× (same ratio) so a short kernel sees about 100 REFs per channel |
+
+**Upstream bug found:** `dram_t` never initialises `banks_time_rw` and `banks_access_rw_total`
+(GPGPU-Sim `dram.cc` constructor). So `Bank_Level_Parallism_Col`, `GrpLevelPara` and
+`write_to_read_ratio_blp_rw_average` print uninitialised memory, which changes with heap
+layout. They are diagnostics only and never feed back into timing. The identity tests
+ignore those three lines and compare everything else, including every per-channel DRAM line.
+
+**Why the build lives outside the repo:** Accel-Sim's build writes into its own source tree:
+- it clones GPGPU-Sim into `gpu-simulator/gpgpu-sim/`;
+- it writes `build/`, `bin/` and `extern/pybind11`, about 100 MB;
+- `setup_environment.sh` symlinks `compile_commands.json` one level up.
+
+`stack3d/scripts/build.sh` therefore assembles two trees in `../3D-STARR-build/`:
+- `stock/`: `git archive main` of the vendored tree plus pristine GPGPU-Sim, used only by the identity tests;
+- `patched/`: the working tree plus GPGPU-Sim with the stack3d files and `hooks.patch`.
+
+Runs need `module load gcc/12.2.0-fasrc01`, because the binaries need GLIBCXX ≥ 3.4.29.
+
+### 14.2 Test results so far
+
+| Tier | Result |
+|---|---|
+| 0, C++ (`stack3d/tests/cpp/test_core.cc`) | **103 / 103 pass** (U1–U8; row-buffer hit fraction with placement 0.969 = identity 0.969) |
+| 0, Python (`stack3d/tests/py`) | **21 / 21 pass** (prep P1–P6, energy model, `run_trace` planning and aggregation) |
+| 1, identity S1 (stock cfg + H200 overrides × stream + real kernels), S2, S3 | **7 / 7 pass**: cycles and every stats line identical to stock |
+| 1, S8 placement dump | **pass** on H200 (probed chunk **128 B**: the IPOLY hash uses bank bit 7) and A100 (**256 B**); injective, every chunk in its layer, shares within 1 chunk |
+| 1, S9 bytes follow placement | **pass**: measured per-layer byte share [0.500, 0.300, 0.200, 0.000] for placement [0.5, 0.3, 0.2, 0] |
+| 1, S9b identity spreads evenly | **pass**: [0.25, 0.25, 0.25, 0.25] |
+| 1, S10, S4–S7, S11–S13 | running in batch job 65001643 (two earlier runs were killed when the interactive session ended) |
+
+### 14.3 Energy and temperature
+
+- **Accel-Sim cannot provide either for H200.**
+  - AccelWattch is calibrated only for Volta (`SM7_QV100` has the XMLs). The A100/H100/H200
+    configs set `-power_simulation_enabled 0`.
+  - Its DRAM model charges reads, writes and precharges only: no refresh, no per-die background power.
+  - There is no thermal model.
+- **Energy:** `collect_results.dram_energy()` computes per-domain DRAM energy from the
+  simulator's counters: background (IDD3N), ACT/PRE, read/write bits, and refresh by **Eq 5**
+  from the new `n_ref` counts. The constants are placeholders of HBM2/HBM3 magnitude (override
+  with `--energy-params`). Scenario comparisons depend mostly on the counters.
+- **Temperature:** use **MFIT** (already in this repo). The closed loop of PDF steps 3, 5 and 6:
+  1. Accel-Sim produces counts.
+  2. `dram_energy()` gives power per domain (`P_L*_W` columns).
+  3. MFIT (or its A, B state-space matrices) gives temperature per layer or stack.
+  4. Eq 1 turns temperature into tREFI.
+  5. `stack3d_refresh.cfg` feeds tREFI back into Accel-Sim. Two or three passes.
+
+### 14.4 Simulation speed: `--layer-simulation` and `--parallel-kernels`
+
+Measured: Accel-Sim runs at about **230 simulated cycles per second** on one core, using
+**8–16 GB of RAM** per full-layer run. The simulator is single-threaded; there is no OpenMP in
+the cycle loop. One Llama-3.1-8B prefill layer takes roughly 15–20 minutes.
+
+`stack3d/tools/run_trace.py` provides two flags. `hbm_stacks.py` passes them through.
+
+- **`--layer-simulation`** detects the repeating layer block in `kernelslist.g` (kernel name +
+  grid + block). It simulates the prologue, one layer per class and the epilogue, then scales
+  cycles and DRAM/refresh counters by layer count. `--layer-classes 2` handles Gemma 2's
+  alternating local/global layers. On the Llama trace it finds period 10 × 3 layers.
+- **`--parallel-kernels`** simulates each kernel as its own process.
+  - **Why it's valid:** in trace-driven mode, each kernel's instructions and addresses come
+    from its own trace, so kernels do not need their predecessors' results. On one stream,
+    kernel times add up. Only microarchitectural state is lost at kernel boundaries (L2
+    contents, DRAM row buffers, refresh phase).
+  - **The gate:** `run_trace.py validate` runs both ways. `--parallel-kernels` refuses to run
+    without a passing record for that trace and config (default 1 % total cycles), unless
+    `--force` is given.
+  - **Smoke validation** (4 truncated real kernels): total cycles **+0.22 %**, DRAM accesses
+    −0.05 %. Per-kernel errors were 0 / +6.6 / +5.2 / −1.5 %. So the split is fine for
+    whole-pass time and energy, but short kernels can individually be off by a few percent.
+    Use sequential mode for per-kernel comparisons such as Nsight rankings.
+  - The batch job repeats the validation on the full decode-layer trace, with refresh off and
+    with per-stack refresh, before using it.
+- **Estimate for Gemma 2 2B on H100**, one core per run, before these flags:
+  - full prefill (~256 tokens): about 3–4 hours;
+  - one decode step: about 1–2 hours.
+
+  With `--layer-simulation --layer-classes 2` and `--parallel-kernels` on 15 cores, either
+  should take minutes.
+
+### 14.5 Per-HBM-stack refresh (`stack3d/experiments/hbm_stacks.py`)
+
+The refresh domain is one HBM stack: the H200 config has 48 channels, so 6 stacks × 8
+channels, using `-stack3d_n_layers 6` with the `block` map. The workload is one full layer of
+the Llama-3.1-8B trace (10 kernels, all thread blocks).
+
+Stack temperatures are an **assumed** gradient, [97, 91, 88, 84, 80, 78] °C. Through Eq 1 that
+gives tREFI of [0.975, 1.95, 1.95, 3.9, 3.9, 3.9] µs and a predicted ρ of
+[0.287, 0.144, 0.144, 0.072, 0.072, 0.072], with tRFC = 280 ns.
+
+Scenarios:
+- off, uniform 3.9 µs, stack-wide (all stacks at the hottest rate);
+- per-stack (Eq 1), per-stack with per-bank REF, per-stack + relaxed KV;
+- three placements: weights only on the cool stacks, weights striped by bandwidth left
+  (1−ρ), and KV on the hot stacks (relaxed) with weights by bandwidth.
+
+Weight and KV regions come from `make_variant_traces.py ranges`: 208 weight regions of 2 MiB
+(about 416 MB, matching one Llama-8B layer's ~436 MB of weights) and 2 KV regions.
+
+Results will appear in `../3D-STARR-build/hbm-stacks/{results.csv,summary.md}` (job 65001643).
