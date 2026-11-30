@@ -130,8 +130,11 @@ DEFAULT_ENERGY = {
 }
 
 
-def dram_energy(r, n_layers, map_spec, dram_mhz, params=None):
-    """Per-domain energy [J] split into background, activate, read/write, refresh."""
+def dram_energy(r, n_layers, map_spec, dram_mhz, params=None, refresh_mode=1):
+    """Per-domain energy [J] split into background, activate, read/write, refresh.
+
+    refresh_mode 2 (per-bank REF): each REFpb refreshes 1/nbk of the rows an
+    all-bank REF does, so it is charged 1/nbk of the all-bank energy (Eq 5)."""
     p = dict(DEFAULT_ENERGY, **(params or {}))
     lm = layer_map(map_spec, r["n_mem"], n_layers)
     out = {k: [0.0] * n_layers for k in ("bg", "act", "rw", "ref", "time_s")}
@@ -142,6 +145,8 @@ def dram_energy(r, n_layers, map_spec, dram_mhz, params=None):
         bits = (d.get("n_rd", 0) + d.get("n_rd_L2_A", 0) + d.get("n_write", 0) +
                 d.get("n_wr_bk", 0)) * atom * 8
         n_ref = r["ref"].get(c, {}).get("n_ref", 0)
+        if refresh_mode == 2:
+            n_ref = n_ref / d["nbk"]  # all-bank-equivalent refreshes
         out["bg"][l] += p["idd3n_a"] * p["vdd"] * t
         out["act"][l] += d.get("n_act", 0) * p["e_act_pre_j"]
         out["rw"][l] += bits * p["e_rw_per_bit_j"]
@@ -164,6 +169,7 @@ def main(argv=None):
     p.add_argument("--dram-mhz", type=float, default=3106.0,
                    help="4th field of -gpgpu_clock_domains (H200: 3106)")
     p.add_argument("--energy-params", help="JSON file overriding DEFAULT_ENERGY")
+    p.add_argument("--refresh-mode", type=int, default=1, help="2 = per-bank REF energy")
     a = p.parse_args(argv)
     params = None
     if a.energy_params:
@@ -184,7 +190,7 @@ def main(argv=None):
         if r["placement"]:
             row["translated"], row["identity"], row["chunk"] = r["placement"]
         if r["n_mem"]:
-            e = dram_energy(r, a.n_layers, a.layer_map, a.dram_mhz, params)
+            e = dram_energy(r, a.n_layers, a.layer_map, a.dram_mhz, params, a.refresh_mode)
             row["E_total_uJ"] = round(sum(e["total"]) * 1e6, 3)
             row["E_ref_uJ"] = round(sum(e["ref"]) * 1e6, 3)
             for l in range(a.n_layers):
