@@ -4,9 +4,21 @@ Design for **step 8 ("Rebuild Accel-Sim, once")** of
 [`docs/per_layer_refresh_workflow_v2.pdf`](docs/per_layer_refresh_workflow_v2.pdf),
 plus the tests that show it works before step 9 (the 18 placement × controller runs).
 
-Status: design only. Everything here comes from reading the code. Nothing in
-`accel-sim-framework/` or GPGPU-Sim has been changed or compiled yet. Code blocks
-are proposed implementations, not tested code.
+Status: **implemented on branch `accel-sim-patch`** (see §14 for what was built, where it
+lives and the test results). §1–§13 are the design. Where the implementation differs from
+the design text, §14 says so and the code is the reference. The code blocks in §5–§6 are
+the design sketches; the real sources are:
+
+| Part | File |
+|---|---|
+| Dependency-free core (layer map, REF streams, round-robin, frame allocator, chunk probe) | `stack3d/gpgpu-sim/src/stack3d_core.h` |
+| GPGPU-Sim refresh config and state | `stack3d/gpgpu-sim/src/stack3d.{h,cc}` |
+| GPGPU-Sim bank-level refresh | `stack3d/gpgpu-sim/src/stack3d_dram.cc` |
+| GPGPU-Sim hooks | `stack3d/gpgpu-sim/hooks.patch` (against `gpgpu-sim_distribution@4195dd4`) |
+| Accel-Sim placement | `accel-sim-framework/gpu-simulator/trace-driven/stack3d_placement.{h,cc}` |
+| Accel-Sim hooks | applied in the vendored tree; copy in `stack3d/accel-sim/hooks.patch` |
+| Tools | `stack3d/tools/{stack3d_prep,collect_results,make_variant_traces}.py` |
+| Build and tests | `stack3d/scripts/{build,run_tests}.sh`, `stack3d/tests/{cpp,py,sim}` |
 
 ---
 
@@ -575,7 +587,7 @@ Algorithm, deterministic and independent of access order:
    - For H200 IPOLY-modulo the bank LSB at bit 7 enters the sub-partition hash. Expect
      128 B, which the probe confirms.
    - The minimum of 128 B keeps every 128 B line contiguous, so coalescing is unaffected.
-2. **Physical pool.** Start at `phys_base` (option, default `1<<44`), above every user VA, so
+2. **Physical pool.** Start at `phys_base` (option, default `1<<48`; user VAs such as `0x7f…` are about 2^47), above every user VA, so
    translated chunks can never collide with untranslated (identity) addresses. Keep one
    cursor per layer. `next_frame(ℓ)` scans `p = cursor_ℓ++` until
    `layer_of_channel(chip(phys_base + p·g)) == ℓ`. Each physical chunk belongs to exactly one
@@ -768,7 +780,7 @@ uint64_t stack3d_placement::translate(uint64_t va) const {
 +  option_parser_register(opp, "-stack3d_placement_dump", OPT_CSTR, &stack3d_placement_dump,
 +                         "write the realised placement here (tests)", "");
 +  option_parser_register(opp, "-stack3d_phys_base", OPT_UINT64, &stack3d_phys_base,
-+                         "base of the simulated physical pool", "17592186044416"); // 1<<44
++                         "base of the simulated physical pool", "281474976710656"); // 1<<48
 @@ (new, at end of file)
 +uint64_t trace_config::s3d(uint64_t a) const { return stack3d ? stack3d->translate(a) : a; }
 +void trace_config::init_stack3d(const memory_config *mc) {

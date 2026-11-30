@@ -16,10 +16,13 @@ Subcommands
 Only reads .traceg / .traceg.xz; never modifies the input directory.
 """
 import argparse
+import atexit
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from collections import defaultdict
 
 WARP = 32
@@ -27,7 +30,47 @@ TMA_OPS = ("UTMALDG", "UTMASTG", "UTMAPF", "UTMAREDG", "UBLKCP", "UBLKPF", "UBLK
 
 
 # --------------------------------------------------------------------------- io
+_TMP = None
+
+
+def _tmpdir():
+    global _TMP
+    if _TMP is None:
+        base = os.environ.get("STACK3D_TMP")
+        if base:
+            os.makedirs(base, exist_ok=True)
+        _TMP = tempfile.mkdtemp(prefix="stack3d_tracez_", dir=base)
+        atexit.register(shutil.rmtree, _TMP, True)
+    return _TMP
+
+
+def tracedsm():
+    exe = os.environ.get("STACK3D_TRACEDSM") or shutil.which("traceDsm")
+    if not exe:
+        here = os.path.dirname(os.path.abspath(__file__))
+        cand = os.path.join(here, "..", "..", "..", "3D-STARR-build", "tools", "traceDsm")
+        exe = cand if os.path.exists(cand) else None
+    if not exe:
+        raise SystemExit("need traceDsm for .tracez (see stack3d/scripts/build.sh) or "
+                         "set STACK3D_TRACEDSM")
+    return exe
+
+
+def tracez_to_traceg(path):
+    """Decompress a .tracez into a temp .traceg (traceDsm writes next to its input)."""
+    d = _tmpdir()
+    link = os.path.join(d, os.path.basename(path))
+    out = link[:-len(".tracez")] + ".traceg"
+    if not os.path.exists(out):
+        if not os.path.exists(link):
+            os.symlink(os.path.abspath(path), link)
+        subprocess.run([tracedsm(), link], check=True, stdout=subprocess.DEVNULL)
+    return out
+
+
 def open_trace(path):
+    if path.endswith(".tracez"):
+        return open(tracez_to_traceg(path), errors="replace")
     if path.endswith(".xz"):
         p = subprocess.Popen(["xz", "-dc", path], stdout=subprocess.PIPE, text=True,
                              errors="replace")
@@ -51,11 +94,23 @@ def read_kernelslist(trace_dir):
 def read_header(path):
     """Header lines (start with '-') and parsed fields, up to the first #BEGIN_TB."""
     hdr, info = [], {}
-    f = open_trace(path)
+    if path.endswith(".tracez"):  # header is plain text, NUL-terminated
+        raw = b""
+        with open(path, "rb") as fb:
+            while b"\0" not in raw:
+                chunk = fb.read(4096)
+                if not chunk:
+                    break
+                raw += chunk
+        f = iter(raw.split(b"\0")[0].decode(errors="replace").splitlines(True))
+    else:
+        f = open_trace(path)
     for line in f:
         if line.startswith("#BEGIN_TB"):
             break
         hdr.append(line.rstrip("\n"))
+        if line.startswith("-kernel name"):
+            pass
         m = re.match(r"-kernel name = (\S+)", line)
         if m:
             info["name"] = m.group(1)
@@ -71,7 +126,8 @@ def read_header(path):
         m = re.match(r"-enable lineinfo = (\d+)", line)
         if m:
             info["lineinfo"] = int(m.group(1))
-    f.close()
+    if hasattr(f, "close"):
+        f.close()
     return hdr, info
 
 
@@ -120,8 +176,38 @@ class InstLine:
             else:
                 raise ValueError(f"unsupported address mode {mode}")
             self.addr_end = i
+        elif self.is_tma:
+            # mbar multicast [mcast_mask] byte_count oob_bytes mode ...
+            i += 1
+            mcast = int(self.t[i]); i += 1
+            if mcast:
+                i += 1
+            i += 2
+            mode = int(self.t[i]); i += 1
+            mask = int(self.t[self.i_mask], 16)
+            if mode == 3:
+                n = int(self.t[i]); i += 1
+                self.addrs = [int(x, 16) for x in self.t[i:i + n]]
+                i += n
+            elif mode == 4:
+                base = int(self.t[i], 16); n = int(self.t[i + 1]); i += 2
+                self.addrs = []
+                if n > 0 and mask:
+                    self.addrs = [base]
+                    for d in self.t[i:i + n - 1]:
+                        self.addrs.append(self.addrs[-1] + int(d))
+                    i += n - 1
+            else:
+                raise ValueError(f"unsupported TMA address mode {mode}")
+            self.addr_end = i
         else:
             self.addrs = []
+
+    def is_read(self):
+        return self.opcode.startswith(("LDG", "LD.", "UTMALDG", "UBLKCP"))
+
+    def is_write(self):
+        return self.opcode.startswith(("STG", "ST.", "UTMASTG", "UTMAREDG", "UBLKRED", "RED", "ATOM"))
 
     def with_stream_addr(self, pc, base, stride, dst_reg):
         t = list(self.t)
@@ -171,10 +257,9 @@ def find_templates(trace_dir, kernels):
                 if ldg is None or (".128" in il.opcode and ".128" not in ldg.opcode):
                     ldg = il
             if ldg is not None and ".128" in ldg.opcode and exit_ is not None:
-                return hdr, info, ldg, exit_
-        if ldg is not None and exit_ is not None:
-            hdr_info = (hdr, info)
-            break
+                return (hdr_info or (hdr, info))[0], (hdr_info or (hdr, info))[1], ldg, exit_
+        if ldg is not None and exit_ is not None and hdr_info is None:
+            hdr_info = (hdr, info)  # keep scanning the listed kernels for a .128 load
     if ldg is None or exit_ is None:
         raise SystemExit("no LDG/EXIT template found in the given kernels")
     return hdr_info[0], hdr_info[1], ldg, exit_
@@ -200,7 +285,8 @@ def write_kernelslist(out, entries):
 def cmd_stream(a):
     ks = [e[1] for e in read_kernelslist(a.trace_dir) if e[0] == "kernel"]
     if a.template_kernels:
-        ks = [k for k in ks if re.search(a.template_kernels, k)] or ks
+        ks = [k for k in ks if re.search(a.template_kernels,
+                                         read_header(os.path.join(a.trace_dir, k))[1].get("name", ""))] or ks
     hdr, info, ldg, exit_ = find_templates(a.trace_dir, ks)
     width = 16 if ".128" in ldg.opcode else (8 if ".64" in ldg.opcode else 4)
     per_warp = WARP * width
@@ -260,7 +346,7 @@ def cmd_truncate(a):
         if a.max_kernels and n_k >= a.max_kernels:
             break
         n_k += 1
-        out_name = re.sub(r"\.xz$", "", k)
+        out_name = re.sub(r"\.xz$", "", re.sub(r"\.tracez$", ".traceg", k))
         src = open_trace(os.path.join(a.trace_dir, k))
         tbs, kept = 0, []
         in_hdr = True
@@ -308,12 +394,11 @@ def cmd_ranges(a):
                 il = InstLine(s, v, li)
             except (ValueError, IndexError):
                 continue
-            if not il.addrs or not (il.opcode.startswith("LDG") or il.opcode.startswith("STG")
-                                    or il.opcode.startswith("LD.") or il.opcode.startswith("ST.")):
+            if not il.addrs or not (il.is_read() or il.is_write()):
                 continue
             for x in il.addrs:
                 r = x // region
-                if il.opcode.startswith(("LDG", "LD.")):
+                if il.is_read():
                     reads[r] += 1
                     if is_gemv:
                         gemv_reads[r] += 1
@@ -339,14 +424,14 @@ def main(argv=None):
     s.add_argument("--ctas", type=int, default=264)
     s.add_argument("--warps", type=int, default=8)
     s.add_argument("--loads", type=int, default=64)
-    s.add_argument("--template-kernels", default="")
+    s.add_argument("--template-kernels", default="act_and_mul|rotary|reshape_and_cache")
     s = sp.add_parser("truncate"); s.add_argument("trace_dir"); s.add_argument("--out", required=True)
     s.add_argument("--kernels", default=".")
     s.add_argument("--max-kernels", type=int, default=0)
     s.add_argument("--tbs", type=int, default=64)
     s = sp.add_parser("ranges"); s.add_argument("trace_dir"); s.add_argument("--out", required=True)
     s.add_argument("--region-mb", type=int, default=2)
-    s.add_argument("--weight-kernels", default="gemv|gemm|matmul|cutlass|sm90")
+    s.add_argument("--weight-kernels", default="nvjet|gemv|gemm|matmul")
     a = p.parse_args(argv)
     {"inspect": cmd_inspect, "stream": cmd_stream, "truncate": cmd_truncate,
      "ranges": cmd_ranges}[a.cmd](a)

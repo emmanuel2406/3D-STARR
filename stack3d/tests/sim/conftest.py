@@ -28,9 +28,16 @@ LLAMA = "H200/traces/device-0"  # prefix; the set is found by search below
 # Options that make an H200 config usable for refresh/placement (see doc §2.3).
 H200_OVERRIDES = ["-gpgpu_simple_dram_model 0", "-gpgpu_n_chiplet_partition 1"]
 
-# Lines that legitimately differ between two otherwise identical runs.
+# Lines that legitimately differ between two otherwise identical runs:
+#  - wall-clock rates and times;
+#  - Bank_Level_Parallism_Col / GrpLevelPara / write_to_read_ratio_blp_rw_average:
+#    upstream dram_t never initialises banks_time_rw / banks_access_rw_total
+#    (gpgpu-sim dram.cc constructor), so these print uninitialised memory.
+#    They are diagnostics only and do not feed back into timing.
 VOLATILE = re.compile(
     r"gpgpu_simulation_time|gpgpu_simulation_rate|gpgpu_silicon_slowdown|"
+    r"gpu_total_sim_rate|Bank_Level_Parallism_Col|GrpLevelPara|"
+    r"write_to_read_ratio_blp_rw_average|"
     r"Accel-Sim \[build|GPGPU-Sim: \*\*\* simulation thread|STACK3D_|stack3d|"
     r"Simulation time|^Processing kernel|^\s*$")
 
@@ -71,6 +78,7 @@ def variants(llama_trace):
     """Generated once per session: stream kernels and truncated decode kernels."""
     tool = os.path.join(REPO, "stack3d", "tools", "make_variant_traces.py")
     out = os.path.join(WORK, "variants")
+    os.environ.setdefault("STACK3D_TMP", os.path.join(WORK, "tmp"))
     v = {
         # ~16.5 MiB streamed once; DRAM-bound on the H200 config
         "stream": (os.path.join(out, "stream"),
@@ -79,7 +87,7 @@ def variants(llama_trace):
                         ["stream", llama_trace, "--ctas", "528", "--warps", "8", "--loads", "32"]),
         "decode": (os.path.join(out, "decode"),
                    ["truncate", llama_trace, "--kernels", os.environ.get(
-                       "STACK3D_DECODE_KERNELS", "gemv|gemm|sm90|flash|attention"),
+                       "STACK3D_DECODE_KERNELS", "nvjet|FlashAttn"),
                     "--max-kernels", "4", "--tbs", "64"]),
     }
     res = {}
