@@ -13,13 +13,16 @@ Relaxed (KV) rows are capped at 3.9 us. tRFC = 280 ns. Real, unscaled times.
   hbm_stacks.py -j 9 [--only perstack,stackwide] [--work DIR]
   hbm_stacks.py --collect            (results.csv + summary.md from finished runs)
 
-Runs are resumable: a run whose sim.log has the exit marker is not redone.
+Runs are resumable: finished segments and scenarios are not redone.
+
+--parallel-kernels   one process per kernel (needs a passing run_trace.py validate
+                     record for this trace + config, or --force)
+--layer-simulation   simulate one layer per layer class and scale (multi-layer traces)
 """
 import argparse
 import math
 import os
 import shutil
-import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
@@ -27,6 +30,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, os.path.join(REPO, "stack3d", "tools"))
 import collect_results as cr  # noqa: E402
+import run_trace as rt  # noqa: E402
 
 BUILD = os.environ.get("STACK3D_BUILD", os.path.join(REPO, "..", "3D-STARR-build"))
 SIM = os.path.join(BUILD, "patched", "accel-sim-framework", "gpu-simulator")
@@ -99,7 +103,7 @@ def run_dir(work, name):
 
 
 def finished(d):
-    log = os.path.join(d, "sim.log")
+    log = os.path.join(d, "aggregate.log")
     if not os.path.exists(log):
         return False
     with open(log, "rb") as f:
@@ -119,46 +123,41 @@ def write_placement(path, ranges_csv, placement):
     return n
 
 
-def prepare(work, name, sc, ranges_csv):
+def scenario_inputs(work, name, sc, ranges_csv):
+    """Simulator option lines and support files for one scenario."""
     d = run_dir(work, name)
-    if finished(d):
-        return d, False
-    shutil.rmtree(d, ignore_errors=True)
-    os.makedirs(d)
-    cfg = os.path.join(SIM, "gpgpu-sim", "configs", "tested-cfgs", "SM90_H200")
-    for f in os.listdir(cfg):
-        shutil.copy(os.path.join(cfg, f), d)
-    shutil.copy(os.path.join(SIM, "configs", "tested-cfgs", "SM90_H200", "trace.config"), d)
+    os.makedirs(d, exist_ok=True)
     opts = ["-gpgpu_simple_dram_model 0", "-gpgpu_n_chiplet_partition 1",
             f"-stack3d_n_layers {N_STACKS}", "-stack3d_layer_map block"]
+    files = {}
     if sc["refresh"]:
-        with open(os.path.join(d, "refresh.cfg"), "w") as f:
+        path = os.path.join(d, "refresh.cfg")
+        with open(path, "w") as f:
             f.write("# stack trefi_strong trefi_relaxed relaxed_frac (DRAM cycles)\n")
             for s, (a, b, fr) in enumerate(sc["refresh"]):
                 f.write(f"{s} {a} {b} {fr}\n")
-        mode = sc.get("mode", 1)
-        opts += [f"-stack3d_refresh_mode {mode}", "-stack3d_refresh_file refresh.cfg",
+        files["refresh.cfg"] = path
+        opts += [f"-stack3d_refresh_mode {sc.get('mode', 1)}", "-stack3d_refresh_file refresh.cfg",
                  f"-stack3d_tRFC {cyc(TRFC_NS)}", f"-stack3d_tRFCpb {cyc(TRFC_NS / 2)}"]
     if sc["placement"]:
         if not os.path.exists(ranges_csv):
             raise SystemExit(f"{name}: needs {ranges_csv} (make_variant_traces.py ranges)")
-        if write_placement(os.path.join(d, "placement.map"), ranges_csv, sc["placement"]):
+        path = os.path.join(d, "placement.map")
+        if write_placement(path, ranges_csv, sc["placement"]):
+            files["placement.map"] = path
             opts.append("-stack3d_placement_file placement.map")
-    with open(os.path.join(d, "extra.config"), "w") as f:
-        f.write("\n".join(opts) + "\n")
-    return d, True
+    return opts, files
 
 
-def run_one(work, name, trace_dir, ranges_csv):
-    d, todo = prepare(work, name, SCENARIOS[name], ranges_csv)
-    if not todo:
+def run_one(work, name, trace_dir, ranges_csv, segs, pool, mode_note):
+    d = run_dir(work, name)
+    if finished(d):
         return name, "cached"
-    cmd = [os.path.join(SIM, "bin", "release", "accel-sim.out"),
-           "-trace", os.path.join(trace_dir, "kernelslist.g"),
-           "-config", "gpgpusim.config", "-config", "trace.config", "-config", "extra.config"]
-    with open(os.path.join(d, "sim.log"), "w") as f:
-        p = subprocess.run(cmd, cwd=d, stdout=f, stderr=subprocess.STDOUT)
-    return name, f"exit={p.returncode} finished={finished(d)}"
+    opts, files = scenario_inputs(work, name, SCENARIOS[name], ranges_csv)
+    agg = rt.execute(segs, trace_dir, os.path.join(d, "segments"), "SM90_H200", opts, files,
+                     None, N_STACKS, "block", mode_note, pool=pool)
+    shutil.copy(os.path.join(d, "segments", "aggregate.log"), os.path.join(d, "aggregate.log"))
+    return name, f"cycles={agg['tot_cycles']}"
 
 
 def collect(work):
@@ -167,7 +166,7 @@ def collect(work):
         d = run_dir(work, name)
         if not finished(d):
             continue
-        r = cr.parse_log(os.path.join(d, "sim.log"), N_STACKS, "block")
+        r = cr.parse_log(os.path.join(d, "aggregate.log"), N_STACKS, "block")
         e = cr.dram_energy(r, N_STACKS, "block", DRAM_MHZ)
         rows.append((name, r, e))
     if not rows:
@@ -223,6 +222,12 @@ def main():
     p.add_argument("--only", default="")
     p.add_argument("--list", action="store_true")
     p.add_argument("--collect", action="store_true")
+    p.add_argument("--parallel-kernels", action="store_true")
+    p.add_argument("--layer-simulation", action="store_true")
+    p.add_argument("--layer-classes", type=int, default=1)
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--validate", action="store_true",
+                   help="validate --parallel-kernels on this trace (refresh off and per-stack)")
     a = p.parse_args()
     trace_dir = a.trace_dir or os.path.join(a.work, "traces", "layer0")
     ranges = a.ranges or os.path.join(a.work, "layer0_ranges.csv")
@@ -235,9 +240,35 @@ def main():
     if a.collect:
         collect(a.work)
         return
-    with ThreadPoolExecutor(max_workers=a.j) as ex:
-        for name, status in ex.map(lambda n: run_one(a.work, n, trace_dir, ranges), names):
-            print(f"{name}: {status}", flush=True)
+    if a.validate:
+        def one(name):
+            opts, files = scenario_inputs(a.work, f"validate_{name}", SCENARIOS[name], ranges)
+            argv = ["validate", "--trace-dir", trace_dir, "--work", os.path.join(a.work, "validate"),
+                    "--name", name, "-j", str(max(2, a.j // 2)), "--n-layers", str(N_STACKS)]
+            for o in opts:
+                argv += ["--opt", o]
+            for k, v in files.items():
+                argv += ["--file", f"{k}={v}"]
+            return name, rt.main(argv)
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            codes = dict(ex.map(one, ["off", "perstack"]))
+        recs, ok = rt.validation_status(trace_dir, "SM90_H200")
+        print(f"validation exit codes {codes}; parallel kernels allowed: {ok}")
+        sys.exit(0 if ok else 2)
+    if a.parallel_kernels and not a.force:
+        recs, ok = rt.validation_status(trace_dir, "SM90_H200")
+        if not ok:
+            raise SystemExit("--parallel-kernels needs a passing `run_trace.py validate` for "
+                             f"{trace_dir} (records: {len(recs)}); or pass --force")
+    segs, info = rt.plan(trace_dir, a.layer_simulation, a.layer_classes, a.parallel_kernels)
+    note = f"{info} parallel_kernels={a.parallel_kernels} layer_simulation={a.layer_simulation}"
+    print(f"{len(names)} scenarios x {len(segs)} segments, {a.j} processes; {note}", flush=True)
+    with ThreadPoolExecutor(max_workers=a.j) as pool, \
+            ThreadPoolExecutor(max_workers=len(names)) as outer:
+        futs = {n: outer.submit(run_one, a.work, n, trace_dir, ranges, segs, pool, note)
+                for n in names}
+        for n, f in futs.items():
+            print(f"{n}: {f.result()[1]}", flush=True)
     collect(a.work)
 
 
