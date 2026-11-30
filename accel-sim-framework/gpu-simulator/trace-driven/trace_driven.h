@@ -132,6 +132,10 @@ class trace_config {
   void parse_config();
   void reg_options(option_parser_t opp);
   char *get_traces_filename() { return g_traces_filename; }
+  // stack3d: tensor placement (null = off)
+  void init_stack3d(const class memory_config *mc);
+  uint64_t s3d(uint64_t a) const;
+  class stack3d_placement *stack3d = nullptr;
 
  private:
   unsigned int_latency, fp_latency, dp_latency, sfu_latency, tensor_latency;
@@ -140,6 +144,8 @@ class trace_config {
   unsigned specialized_unit_initiation[SPECIALIZED_UNIT_NUM];
 
   char *g_traces_filename;
+  char *stack3d_placement_file, *stack3d_placement_dump;  // stack3d
+  unsigned long long stack3d_phys_base;                   // stack3d
   char *trace_opcode_latency_initiation_int;
   char *trace_opcode_latency_initiation_sp;
   char *trace_opcode_latency_initiation_dp;
