@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Per-HBM-stack refresh experiments on a real Llama-3.1-8B decode layer (H200).
+"""Per-HBM-stack refresh experiments on a real Llama-3.1-8B layer (H200).
+
+The pre-collected trace is a ~256-token PREFILL layer (rotary over 255 tokens).
 
 Refresh domain = one HBM stack. The SM90_H200 config has 48 channels; with
 -stack3d_n_layers 6 and the 'block' map, stack s owns channels 8s..8s+7.
@@ -167,7 +169,8 @@ def collect(work):
         if not finished(d):
             continue
         r = cr.parse_log(os.path.join(d, "aggregate.log"), N_STACKS, "block")
-        e = cr.dram_energy(r, N_STACKS, "block", DRAM_MHZ)
+        e = cr.dram_energy(r, N_STACKS, "block", DRAM_MHZ,
+                           refresh_mode=SCENARIOS[name].get("mode", 1))
         rows.append((name, r, e))
     if not rows:
         print("no finished runs")
@@ -194,7 +197,7 @@ def collect(work):
             vals += [f"{b / tot_b:.3f}" for b in r["bytes_layer"]]
             f.write(",".join(str(v) for v in vals) + "\n")
     with open(os.path.join(work, "summary.md"), "w") as f:
-        f.write("# Per-HBM-stack refresh on one Llama-3.1-8B decode layer (H200 config)\n\n")
+        f.write("# Per-HBM-stack refresh on one Llama-3.1-8B prefill layer (~256 tokens, H200 config)\n\n")
         f.write(f"Assumed stack temperatures (C): {STACK_TEMPS_C}; Eq 1 tREFI (ns): "
                 f"{PER_STACK_NS}; tRFC {TRFC_NS} ns; DRAM {DRAM_MHZ} MHz.\n\n")
         f.write("| scenario | what | cycles | vs off | vs stack-wide | refresh energy vs stack-wide | "

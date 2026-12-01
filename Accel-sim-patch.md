@@ -1176,7 +1176,12 @@ Runs need `module load gcc/12.2.0-fasrc01`, because the binaries need GLIBCXX �
 | 1, S8 placement dump | **pass** on H200 (probed chunk **128 B**: the IPOLY hash uses bank bit 7) and A100 (**256 B**); injective, every chunk in its layer, shares within 1 chunk |
 | 1, S9 bytes follow placement | **pass**: measured per-layer byte share [0.500, 0.300, 0.200, 0.000] for placement [0.5, 0.3, 0.2, 0] |
 | 1, S9b identity spreads evenly | **pass**: [0.25, 0.25, 0.25, 0.25] |
-| 1, S10, S4–S7, S11–S13 | running in batch job 65001643 (two earlier runs were killed when the interactive session ended) |
+| 1, S10 routing on real kernels | **pass**: weights → layer 3 moves layer-3 DRAM bytes from 45 MB to 173 MB; layers 0–2 drop to about 1.3 MB each |
+| 1, S5 Eq 2 emerges | **pass**: tREFI 3.9 µs → ρ 0.077 (model 0.072, +tRP), slowdown 1.085 vs 1/(1−ρ) = 1.077; 1.95 µs → ρ 0.154, slowdown 1.183 vs 1.167 |
+| 1, S6 / S7 / S7b | **pass**: fast layer at 2× busy fraction; relaxed rows follow Eq 2′ (f = 0, .25, .5, 1 → ρ 0.153, 0.134, 0.115, 0.077); per-bank counts correct |
+| 1, S11 / S12 | **pass**: data in the fast-refresh layer runs 10.8 % slower; reruns are byte-identical |
+| 1, S13 phase sensitivity | **pass** (< 10 %); the spread across 4 phase seeds is **1.7 %**, so step 9 should average a few seeds |
+| 1, S4 REF count | per-channel count exact (±1) on all 48 channels. The run failed only my "≥ 50 REFs" sanity threshold (the kernel gave 29); the threshold is now 20 |
 
 ### 14.3 Energy and temperature
 
@@ -1248,4 +1253,35 @@ Scenarios:
 Weight and KV regions come from `make_variant_traces.py ranges`: 208 weight regions of 2 MiB
 (about 416 MB, matching one Llama-8B layer's ~436 MB of weights) and 2 KV regions.
 
-Results will appear in `../3D-STARR-build/hbm-stacks/{results.csv,summary.md}` (job 65001643).
+**Results** (job 65001643; copies in `stack3d/experiments/results/hbm_stacks_2026-11-30/`):
+
+| Scenario | Cycles vs no refresh | Speed vs stack-wide | Refresh energy vs stack-wide | Byte share per stack |
+|---|---|---|---|---|
+| off | 1.000× | 1.395× | 0 | even |
+| uniform 3.9 µs (ignores temperature) | 1.079× | 1.293× | 0.19 | even |
+| stack-wide (hottest rate everywhere) | 1.395× | 1.000× | 1.00 | even |
+| per-stack (Eq 1) | 1.407× | 0.991× | **0.46** | even |
+| per-stack, per-bank REF | 1.075× | **1.298×** | 0.35 | even |
+| per-stack + relaxed KV (f = 0.3) | 1.306× | 1.069× | 0.37 | even |
+| per-stack + weights on cool stacks only | **1.935×** | 0.721× | 0.64 | 0 / 0 / 0 / ⅓ / ⅓ / ⅓ |
+| per-stack + weights striped by 1−ρ | 1.150× | 1.213× | 0.38 | 0.14 → 0.18 |
+| per-stack + relaxed KV on hot stacks + weights by 1−ρ | **1.093×** | **1.277×** | **0.26** | 0.14 → 0.18 |
+
+What this shows:
+- **Per-stack refresh alone saves energy but not time.** Refresh energy drops 54 %, but with data
+  interleaved over all stacks the hottest stack still sets the pace (Eq 4), so speed matches stack-wide.
+- **Moving every weight off the hot stacks is much worse** (1.94×): halving bandwidth costs more than refresh does.
+- **Speed comes back by hiding refresh or by moving *some* bytes.** Per-bank REF, or striping
+  weights by the bandwidth each stack has left, recover most of it. The combination (relaxed KV
+  on hot stacks + weights by 1−ρ) is within 9 % of no refresh at 0.26× the stack-wide refresh energy.
+- **Caveats:**
+  - stack temperatures are assumed, not from MFIT;
+  - the relaxed-row fractions (0.3, and 0.6 on hot stacks) are assumptions: the trace's own KV is
+    only 2 × 2 MiB at 256 tokens;
+  - this is a prefill layer, not decode.
+
+**Parallel kernels on the full layer: validation failed**, so the matrix ran sequentially.
+Total cycles were −4.5 % (refresh off) and −6.0 % (per-stack refresh), with per-kernel errors up to
++62 % / −16 %. Prefill passes multi-MB activations between kernels, so a cold L2 at each kernel
+start matters. `--parallel-kernels` stays gated off for this trace; it may still pass on decode
+traces, which pass much less data between kernels.

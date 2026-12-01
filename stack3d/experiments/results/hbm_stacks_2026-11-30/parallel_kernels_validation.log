@@ -1,0 +1,42 @@
+{
+ "cycles_seq": 678219,
+ "cycles_par": 647933,
+ "cycles_rel_err": -0.044655192496818874,
+ "dram_accesses_rel_err": 0.0131849387753105,
+ "per_kernel_rel_err": [
+  0.0,
+  0.0677,
+  0.1008,
+  0.097,
+  0.0004,
+  0.1156,
+  -0.0566,
+  0.3334,
+  -0.1622,
+  0.237
+ ],
+ "pass": false,
+ "tolerance": 0.01
+}
+{
+ "cycles_seq": 954530,
+ "cycles_par": 897721,
+ "cycles_rel_err": -0.059515154054875175,
+ "dram_accesses_rel_err": 0.013299035340858287,
+ "n_ref_rel_err": -0.05938045776266201,
+ "per_kernel_rel_err": [
+  0.0,
+  0.1218,
+  0.2211,
+  0.1663,
+  0.0004,
+  0.1215,
+  -0.0954,
+  0.4087,
+  -0.1585,
+  0.6156
+ ],
+ "pass": false,
+ "tolerance": 0.01
+}
+validation exit codes {'off': 2, 'perstack': 2}; parallel kernels allowed: False
