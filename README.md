@@ -180,3 +180,56 @@ stack3d/scripts/run_tests.sh 1                      # simulator tests, ~2 h (nee
 ```
 
 Saved results from the first run are in `stack3d/experiments/results/hbm_stacks_2026-11-30/`.
+
+## Workload and traces (workflow step 4)
+
+Code in `stack3d/workload/`, written against vLLM 0.33. It runs the real model in vLLM on a GPU;
+prompts are random tokens of chosen lengths, because KV traffic depends on token counts, not on
+what the tokens say.
+
+### 4a. Serving run → `traffic.csv`, `kv_idle.csv`
+
+```bash
+# 1. A multi-turn workload (no GPU needed). Length defaults are placeholders: sweep them.
+python3 stack3d/workload/sessions.py --rate 0.5 --duration 120 --think human-mild \
+    --max-context 8192 --out workload.jsonl
+
+# 2. Serve it (any CUDA GPU with vLLM installed).
+python3 stack3d/workload/serve_trace.py --workload workload.jsonl --out run_dir/ \
+    --model google/gemma-2-2b-it --dtype bfloat16
+```
+
+- Think-time presets: `human-mild` N(5 s, 2²), `human-rapid` N(1 s, 0.1²), `agent`
+  (10 ms – 2 s, covers gaps below a 64 ms refresh cap), `none`, or a spec like `lognormal:3,1`.
+- Requests run on a **simulated clock**: a step advances it by the step's measured GPU time, a
+  follow-up turn arrives `think_s` after the previous answer, and idle gaps are skipped. Think
+  times cost no real time.
+- Follow-up turns resend the whole history, so they hit vLLM's prefix cache. That parked KV is
+  what the idle times measure.
+
+| File | One row per | Main columns |
+|---|---|---|
+| `traffic.csv` | engine step (or idle gap) | `t_start_s`, `dt_s`, `phase`, `prefill_tokens`, `decode_seqs`, `weights_read_bytes`, `{local,global}_kv_read_bytes`, `{local,global}_kv_write_bytes`, live / new / reread / evicted block counts |
+| `kv_idle.csv` | group of KV blocks unread for more than one step | `class`, `n_blocks`, `bytes`, `idle_s`, `ended_by` (`reread`, `evicted`, `end`) |
+| `meta.json` | run | model, KV groups (class, layers, bytes per token), weight bytes, totals |
+
+Only `reread` gaps can turn a bit flip into a wrong answer; `evicted` data was overwritten
+before anyone read it. KV read bytes are first-order (each step reads the KV of every token
+it attends to, once); step 9 measures the real traffic.
+
+### 4b. Trace run → `kernelslist.g`, `*.traceg`, `ranges.csv`
+
+```bash
+# Check ranges.csv and the byte counts on any GPU, without the tracer:
+python3 stack3d/workload/trace_decode.py --dry-run --batch 2 --context 512 --out dry/
+
+# Real trace (A100 / H100 / H200; build the NVBit tracer once first):
+stack3d/scripts/trace_decode.sh ../3D-STARR-traces/gemma2_b16_n4096 --batch 16 --context 4096
+```
+
+It warms up, then traces exactly one decode step of all layers and writes `ranges.csv` from
+the same process, so the addresses match the trace. Local and global KV share one buffer in
+vLLM, so KV ranges are classed per block by the group that owns the block at that step. The
+script checks its address arithmetic against vLLM's tensors and aborts on a mismatch.
+
+Tests: `python3 -m pytest stack3d/tests/py/test_workload.py` (no GPU, no vLLM).
