@@ -404,7 +404,7 @@ def windows(rows, dims, min_s):
     return out
 
 
-def calibrate(runs, params, window_s=1.0, gpu_peak_w=None, sram_byte_share=0.5):
+def calibrate(runs, params, window_s=1.0, gpu_peak_w=None, sram_byte_share=None):
     """Fit E = active*dt + e_flop*FLOPs + e_byte*bytes to the measured GPU energy
     and rescale to the design point. `runs` is a list of (rows, meta).
 
@@ -434,6 +434,10 @@ def calibrate(runs, params, window_s=1.0, gpu_peak_w=None, sram_byte_share=0.5):
     comp_cap, sram_cap = params["compute"]["cap_w"], params["sram"]["cap_w"]
     k = (comp_cap + sram_cap) / peak          # GPU watts -> design-point watts
     r = sram_cap / (comp_cap + sram_cap)      # SRAM share of the static power
+    if sram_byte_share is None:
+        # Same share for the per-byte energy. A larger share (0.5) pinned SRAM at its
+        # cap on A100 decode steps and lost about a fifth of the measured power.
+        sram_byte_share = r
     logic = {
         "compute": {"idle_w": k * gpu_idle * (1 - r), "active_w": k * active * (1 - r),
                     "e_flop_j": k * e_flop, "e_byte_j": k * e_byte * (1 - sram_byte_share),
@@ -451,7 +455,7 @@ def calibrate(runs, params, window_s=1.0, gpu_peak_w=None, sram_byte_share=0.5):
         "r2": 1.0 - sse / sst,
         "mean_abs_error_w": sum(abs(y - sum(c * x for c, x in zip((active, e_flop, e_byte), xr)))
                                 / xr[0] for xr, y in zip(xs, ys)) / len(ws),
-        "scale_to_design": k,
+        "scale_to_design": k, "sram_byte_share": sram_byte_share,
     }
     return logic, report
 
@@ -511,8 +515,9 @@ def main(argv=None):
     c.add_argument("--window", type=float, default=1.0, help="seconds per fit window")
     c.add_argument("--gpu-peak-w", type=float,
                    help="GPU power that maps to the design-point cap (default: highest window)")
-    c.add_argument("--sram-byte-share", type=float, default=0.5,
-                   help="share of the per-byte energy given to the SRAM strip")
+    c.add_argument("--sram-byte-share", type=float,
+                   help="share of the per-byte energy given to the SRAM strip "
+                        "(default: SRAM's share of the power caps)")
     a = p.parse_args(argv)
     try:
         return {"run": cmd_run, "calibrate": cmd_calibrate}[a.cmd](a)

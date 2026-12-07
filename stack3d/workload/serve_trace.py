@@ -154,6 +154,10 @@ def main(argv=None):
     _, wbytes = weights_info(engine)
     tap = EngineTap(engine, weights_bytes=wbytes, time_scale=a.time_scale)
     gpu_idle_w = tap.gpu.idle_watts(2.0)   # model loaded, nothing running
+    if gpu_idle_w is None:
+        print("WARNING: no GPU energy counter (is pynvml / nvidia-ml-py installed?): "
+              "gpu_energy_j will be empty and power_model.py calibrate cannot use this run",
+              file=sys.stderr, flush=True)
     tok = engine.get_tokenizer()
     max_len = engine.model_config.max_model_len
 

@@ -29,8 +29,19 @@ fi
 
 # The tracer writes to $TRACES_FOLDER/traces/. run.sh loads it with tracing off;
 # trace_decode.py switches it on for exactly one decode step.
+#
+# Same environment as others/torch_hook/run.sh, except SPINLOCK_HANDLING_MODE:
+# run.sh sets it to 2, which needs $TRACES_FOLDER/spinlock_detection/
+# spinlock_instructions.txt from a separate spinlock_tool pass and segfaults in
+# the tracer's receive thread without it. A decode step has no spinlocks.
 export TRACES_FOLDER=$OUT
-"$TRACER/others/torch_hook/run.sh" "$PY" "$REPO/stack3d/workload/trace_decode.py" --out "$OUT" "$@"
+export PYTHONPATH="$TRACER/others:$TRACER/tracer_tool:${PYTHONPATH:-}"
+export CUDA_INJECTION64_PATH="$TRACER/tracer_tool/tracer_tool.so"
+export NVBIT_INSTRUMENTATION_ENABLED=0
+export ALLOW_REG_VAL_TRACING=1
+export SPINLOCK_HANDLING_MODE=${SPINLOCK_HANDLING_MODE:-0}
+export VLLM_ENABLE_V1_MULTIPROCESSING=0
+"$PY" "$REPO/stack3d/workload/trace_decode.py" --out "$OUT" "$@"
 
 shopt -s nullglob
 lists=("$OUT"/traces/kernelslist "$OUT"/traces/kernelslist_ctx_*)
@@ -46,4 +57,5 @@ if [ "$found" = 0 ]; then
   echo "no kernelslist in $OUT/traces: the tracer recorded nothing" >&2; exit 1
 fi
 echo "done: $OUT"
-ls -la "$OUT" "$OUT/traces" | head -40
+ls "$OUT"
+echo "traces/: $(ls "$OUT/traces" | wc -l) files, $(du -sh "$OUT/traces" | cut -f1)"

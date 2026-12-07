@@ -217,7 +217,7 @@ Only `reread` gaps can turn a bit flip into a wrong answer; `evicted` data was o
 before anyone read it. KV read bytes are first-order (each step reads the KV of every token
 it attends to, once); step 9 measures the real traffic.
 
-### 4b. Trace run → `kernelslist.g`, `*.traceg`, `ranges.csv`
+### 4b. Trace run → `kernelslist.g`, `*.tracez`, `ranges.csv`
 
 ```bash
 # Check ranges.csv and the byte counts on any GPU, without the tracer:
@@ -225,12 +225,59 @@ python3 stack3d/workload/trace_decode.py --dry-run --batch 2 --context 512 --out
 
 # Real trace (A100 / H100 / H200; build the NVBit tracer once first):
 stack3d/scripts/trace_decode.sh ../3D-STARR-traces/gemma2_b16_n4096 --batch 16 --context 4096
+
+# Check the trace against ranges.csv and the predicted byte counts (needs traceDsm):
+python3 stack3d/workload/check_trace.py ../3D-STARR-traces/gemma2_b16_n4096 --jobs 16
 ```
 
 It warms up, then traces exactly one decode step of all layers and writes `ranges.csv` from
 the same process, so the addresses match the trace. Local and global KV share one buffer in
 vLLM, so KV ranges are classed per block by the group that owns the block at that step. The
 script checks its address arithmetic against vLLM's tensors and aborts on a mismatch.
+
+`check_trace.py` looks up every traced memory instruction in `ranges.csv` and prints, per
+class, the bytes touched, read and written next to what `step.json` predicted.
+
+**Measured on an A100 80 GB** (FASRC, driver 610.57, NVBit 1.8, vLLM 0.32.0, Gemma 2 2B
+bf16, batch 1, context 512): one decode step is 1,478 kernels and 38.9 M memory
+instructions; 20 min to trace, 5 min to post-process; 2.4 GB of `.tracez`.
+
+| class | range bytes | read in trace | predicted read | written | predicted written |
+|---|---|---|---|---|---|
+| weights | 5,228,683,776 | 5,228,688,384 | 5,228,683,776 | 0 | – |
+| global KV | 28,114,944 | 27,475,968 | 27,422,720 | 53,248 | 53,248 |
+| local KV | 28,114,944 | 54,951,936 | 27,422,720 | 53,248 | 53,248 |
+
+Weights are read exactly once and KV writes match exactly. Local (sliding-window) layers
+read their KV **twice** per step, so the first-order local KV read bytes in `traffic.csv`
+are 2x too low for this vLLM version; step 9 should take KV traffic from the trace.
+
+#### On a Slurm cluster (FASRC)
+
+`stack3d/scripts/trace_job.sbatch` runs either form as a job. It expects one directory
+(`STARR_ROOT`) holding `env/` (Python with vLLM), `hf/` (`HF_HOME` with the model) and
+`3D-STARR/` (this repo with the tracer built):
+
+```bash
+export STARR_ROOT=/n/holylabs/<lab>/Users/<you>/3d-starr
+# once, on a login node (the node has no GPU, so force the CUDA builds):
+CONDA_OVERRIDE_CUDA=13.3 mamba create -y -p $STARR_ROOT/env -c conda-forge --override-channels \
+  python=3.12 "vllm=0.32.0=cuda130*" "pytorch=*=cuda*" "cuda-version=13.3" pytest pip
+mamba remove -y -p $STARR_ROOT/env --force torchaudio   # needs a newer glibc than Rocky 8 has
+module load gcc/13.2.0 cuda/13.3.1
+(cd $STARR_ROOT/3D-STARR/accel-sim-framework/util/tracer_nvbit && ./install_nvbit.sh && \
+  CXX=g++ make -C tracer_tool && make -C tracer_tool/traces-processing && make -C others/traceDsm_tool)
+
+sbatch -A <account> -p gpu -o $STARR_ROOT/logs/%x-%j.out \
+  --export=ALL,OUT=$STARR_ROOT/runs/b1_c512,ARGS="--batch 1 --context 512" \
+  stack3d/scripts/trace_job.sbatch            # add DRY=1 to skip NVBit
+```
+
+Things that bit on FASRC: pip has no `llguidance` wheel for glibc 2.28 (use conda-forge);
+conda picks CPU builds of PyTorch on a login node unless `CONDA_OVERRIDE_CUDA` is set;
+vLLM's sampler compiles a Triton helper that needs `cuda.h` and `ptxas` (the job loads the
+`cuda` module); `others/torch_hook/run.sh` sets `SPINLOCK_HANDLING_MODE=2`, which segfaults
+the tracer unless a spinlock-detection pass was run first (`trace_decode.sh` sets it to 0).
 
 Tests: `python3 -m pytest stack3d/tests/py/test_workload.py` (no GPU, no vLLM).
 
@@ -264,6 +311,19 @@ python3 stack3d/power/power_model.py run --run-dir run_dir/ --out power_dir/    
   **The default coefficients are placeholders.** `calibrate` fits them to measured GPU energy
   and rescales so the GPU's peak maps to the 330 W design point; do it on the GPU and workload
   mix you report.
+- **A100 calibration** (`stack3d/power/logic_params_a100.json`, pass it with `--params`):
+  fitted on an A100 80 GB (FASRC) to two Gemma 2 2B serving runs, a chat mix (790 requests,
+  9,704 steps) and a prefill-heavy mix (175 requests of ~1,900 prompt tokens). 263 one-second
+  windows, R² 0.62, mean error 24 W; the GPU's highest window (339 W) maps to the 330 W design
+  point (scale 0.975). Measured GPU power: decode 217 W, prefill 219 W, mixed steps 249 W.
+  With these coefficients the chat run gives compute 187 W + SRAM 18 W in decode (205 W
+  against 211 W measured after scaling) and 278 W + 17 W in mixed steps; DRAM is 1.0 W per
+  die idle and 3.2 W per die in decode (4 dies, data spread evenly, 3.9 µs refresh).
+  The fitted active power (88 W) is below the 98 W measured right after model load, so idle
+  and active static power are equal in this file.
+- The per-byte energy is split between compute and SRAM in proportion to their caps (9% to
+  SRAM); `--sram-byte-share` changes it. A 50/50 split pinned SRAM at its cap on A100 decode
+  steps and lost a fifth of the measured power.
 - Stack and energy parameters (`channels_per_layer`, `bytes_per_act`, DRAM currents, caps) are
   in `DEFAULT_PARAMS`; override any of them with `--params file.json`.
 
