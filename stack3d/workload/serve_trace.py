@@ -12,7 +12,8 @@ real time but show up in the idle times.
 Outputs in --out:
   traffic.csv   one row per engine step (and per idle gap): simulated time,
                 GPU time, phase, bytes of weights / local KV / global KV read,
-                KV bytes written, block counts
+                KV bytes written, block counts, attention token pairs, and the
+                GPU energy NVML measured for the step (for the power model)
   kv_idle.csv   one row per group of KV blocks that sat unread for more than
                 one step, with how the gap ended (reread | evicted | end)
   meta.json     model, KV cache groups, weight bytes, totals
@@ -149,9 +150,10 @@ def main(argv=None):
     os.makedirs(a.out, exist_ok=True)
 
     engine = build_engine(a)
-    from engine_tap import TRAFFIC_FIELDS, EngineTap
+    from engine_tap import TRAFFIC_FIELDS, EngineTap, model_dims
     _, wbytes = weights_info(engine)
     tap = EngineTap(engine, weights_bytes=wbytes, time_scale=a.time_scale)
+    gpu_idle_w = tap.gpu.idle_watts(2.0)   # model loaded, nothing running
     tok = engine.get_tokenizer()
     max_len = engine.model_config.max_model_len
 
@@ -167,6 +169,8 @@ def main(argv=None):
         "vllm_version": vllm.__version__, "max_model_len": max_len,
         "prefix_caching": not a.no_prefix_caching, "time_scale": a.time_scale,
         "weights_bytes": wbytes,
+        "model_dims": engine.collective_rpc(model_dims)[0],
+        "gpu_idle_w": None if gpu_idle_w is None else round(gpu_idle_w, 2),
         "kv_pool_blocks": tap.pool.num_gpu_blocks,
         "kv_groups": [vars(g) | {"token_bytes": g.token_bytes} for g in tap.groups],
         "workload": sess.summarize(sessions),

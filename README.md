@@ -209,7 +209,7 @@ python3 stack3d/workload/serve_trace.py --workload workload.jsonl --out run_dir/
 
 | File | One row per | Main columns |
 |---|---|---|
-| `traffic.csv` | engine step (or idle gap) | `t_start_s`, `dt_s`, `phase`, `prefill_tokens`, `decode_seqs`, `weights_read_bytes`, `{local,global}_kv_read_bytes`, `{local,global}_kv_write_bytes`, live / new / reread / evicted block counts |
+| `traffic.csv` | engine step (or idle gap) | `t_start_s`, `dt_s`, `phase`, `prefill_tokens`, `decode_seqs`, `weights_read_bytes`, `{local,global}_kv_read_bytes`, `{local,global}_kv_write_bytes`, live / new / reread / evicted block counts, `attn_pairs`, `gpu_energy_j` (NVML) |
 | `kv_idle.csv` | group of KV blocks unread for more than one step | `class`, `n_blocks`, `bytes`, `idle_s`, `ended_by` (`reread`, `evicted`, `end`) |
 | `meta.json` | run | model, KV groups (class, layers, bytes per token), weight bytes, totals |
 
@@ -233,3 +233,38 @@ vLLM, so KV ranges are classed per block by the group that owns the block at tha
 script checks its address arithmetic against vLLM's tensors and aborts on a mismatch.
 
 Tests: `python3 -m pytest stack3d/tests/py/test_workload.py` (no GPU, no vLLM).
+
+## Power model (workflow step 5)
+
+`stack3d/power/power_model.py` turns a step 4a run into power per heat source: the compute
+block and the SRAM strip of the logic die, and each DRAM die. Pure Python, no GPU. HotSpot is
+not used: MFIT already models the logic die from these block powers.
+
+```bash
+# Optional but recommended: fit the logic coefficients to the GPU energy NVML measured.
+python3 stack3d/power/power_model.py calibrate --run-dir run_dir/ --out logic_params.json
+
+# Power for one placement and controller (defaults: interleaved data, 3.9 us everywhere).
+python3 stack3d/power/power_model.py run --run-dir run_dir/ --out power_dir/     --params logic_params.json --n-layers 4     --placement placement.csv --placement-id C     --refresh refresh_per_layer.csv --controller per-layer-relaxed
+```
+
+| File | What it holds |
+|---|---|
+| `power_trace.csv` | `P_compute_W`, `P_sram_W`, `P_dram_L*_W` in 0.1 s bins (`--dt`), the thermal model's time step; energy is conserved |
+| `power_steady.csv` | time-weighted average per phase (prefill, decode, mixed, idle, busy, all), for steady-state temperatures |
+| `power_steps.csv` | the same per engine step, with FLOPs and bytes |
+| `power_summary.json` | parameters used, relaxed-row fraction and refresh power per die, DRAM breakdown (background / activate / read-write / refresh) |
+
+- **DRAM die:** background + activations + read/write + refresh (Eq 5), with the constants of
+  `collect_results.py`. Bytes per die = bytes per class from `traffic.csv` × the placement's
+  share. It reads the same `placement.csv` and `refresh_per_layer.csv` as `stack3d_prep.py`,
+  so step 6 can loop: power → temperature → tREFI → power.
+- **Logic die:** `idle_w` when nothing runs, otherwise
+  `active_w + e_flop·FLOPs/dt + e_byte·bytes/dt`, capped at 300 W (compute) and 30 W (SRAM).
+  **The default coefficients are placeholders.** `calibrate` fits them to measured GPU energy
+  and rescales so the GPU's peak maps to the 330 W design point; do it on the GPU and workload
+  mix you report.
+- Stack and energy parameters (`channels_per_layer`, `bytes_per_act`, DRAM currents, caps) are
+  in `DEFAULT_PARAMS`; override any of them with `--params file.json`.
+
+Tests: `python3 -m pytest stack3d/tests/py/test_power.py`.

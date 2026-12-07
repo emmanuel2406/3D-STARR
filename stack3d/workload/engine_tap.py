@@ -30,6 +30,7 @@ TRAFFIC_FIELDS = (
     "weights_read_bytes",
     "local_kv_read_bytes", "global_kv_read_bytes",
     "local_kv_write_bytes", "global_kv_write_bytes",
+    "attn_pairs", "gpu_energy_j",
     "local_kv_live_blocks", "global_kv_live_blocks",
     "new_blocks", "reread_blocks", "evicted_cached_blocks", "prefix_hit_blocks",
     "kv_usage", "n_running", "n_waiting",
@@ -40,6 +41,35 @@ def _cuda_sync():
     import torch
     if torch.cuda.is_available():
         torch.cuda.synchronize()
+
+
+class GpuEnergy:
+    """The GPU's energy counter through NVML (joules), or None if unsupported."""
+
+    def __init__(self, index=0):
+        self.handle = None
+        try:
+            import pynvml
+            pynvml.nvmlInit()
+            handle = pynvml.nvmlDeviceGetHandleByIndex(index)
+            pynvml.nvmlDeviceGetTotalEnergyConsumption(handle)
+            self.nvml, self.handle = pynvml, handle
+        except Exception:
+            pass
+
+    def joules(self):
+        if self.handle is None:
+            return None
+        return self.nvml.nvmlDeviceGetTotalEnergyConsumption(self.handle) / 1000.0
+
+    def idle_watts(self, seconds=1.0):
+        """Average power over `seconds` of doing nothing."""
+        e0 = self.joules()
+        if e0 is None:
+            return None
+        t0 = time.perf_counter()
+        time.sleep(seconds)
+        return (self.joules() - e0) / (time.perf_counter() - t0)
 
 
 def find_engine_core(engine):
@@ -125,6 +155,8 @@ class EngineTap:
         self.after_execute = []    # fn(scheduler_output)
         self._row = None
         self._t0 = 0.0
+        self.gpu = GpuEnergy()
+        self._e0 = None
 
         self.pool.metrics_collector = _PoolCollector(self, self.pool.metrics_collector)
         self._orig_schedule = self.sched.schedule
@@ -147,12 +179,14 @@ class EngineTap:
         for fn in self.before_execute:
             fn(out)
         _cuda_sync()
+        self._e0 = self.gpu.joules()
         self._t0 = time.perf_counter()
         return out
 
     def _update_from_output(self, scheduler_output, model_output, *args, **kwargs):
         _cuda_sync()
         self.last_exec_s = time.perf_counter() - self._t0
+        e1 = self.gpu.joules()
         for fn in self.after_execute:
             fn(scheduler_output)
         result = self._orig_update(scheduler_output, model_output, *args, **kwargs)
@@ -160,6 +194,7 @@ class EngineTap:
         if row is not None:
             dt = self.last_exec_s * self.time_scale
             row["exec_s"] = round(self.last_exec_s, 6)
+            row["gpu_energy_j"] = "" if e1 is None else round(e1 - self._e0, 3)
             row["dt_s"] = round(dt, 6)
             self.now += dt
             self.rows.append(row)
@@ -192,6 +227,12 @@ class EngineTap:
                 row[f"{g.cls}_read_bytes"] += attended * g.token_bytes
                 row[f"{g.cls}_write_bytes"] += n_sched * g.token_bytes
                 row[f"{g.cls}_live_blocks"] += live
+                # (query token, attended token) pairs, summed over this group's
+                # layers: the new tokens attend to the old ones and to each other.
+                context = n_computed + (n_sched + 1) / 2
+                if g.window:
+                    context = min(context, g.window)
+                row["attn_pairs"] += int(n_sched * context) * g.n_layers
 
         if row["n_reqs"]:
             row["weights_read_bytes"] = self.weights_bytes
@@ -215,7 +256,7 @@ class EngineTap:
             return
         row = dict.fromkeys(TRAFFIC_FIELDS, 0)
         row.update(step=-1, t_start_s=round(self.now, 6), dt_s=round(t - self.now, 6),
-                   phase="idle", kv_usage=round(self.pool.get_usage(), 5))
+                   phase="idle", kv_usage=round(self.pool.get_usage(), 5), gpu_energy_j="")
         self.rows.append(row)
         self.now = t
 
@@ -243,6 +284,40 @@ def model_weight_tensors(worker):
     model = worker.model_runner.model
     return [(name, p.data_ptr(), p.numel() * p.element_size())
             for name, p in model.named_parameters()]
+
+
+def model_dims(worker):
+    """Sizes the power model needs for FLOP counts. Run through collective_rpc."""
+    runner = worker.model_runner
+    hf = runner.model_config.hf_config
+
+    def cfg(name, default=0):
+        for c in (hf, getattr(hf, "text_config", None)):
+            if c is not None and getattr(c, name, None) is not None:
+                return getattr(c, name)
+        return default
+
+    vocab = cfg("vocab_size")
+    seen, n_params, embed_params = set(), 0, 0
+    for _, p in runner.model.named_parameters():
+        if p.data_ptr() in seen:      # tied weights
+            continue
+        seen.add(p.data_ptr())
+        n_params += p.numel()
+        if p.dim() == 2 and p.shape[0] == vocab:
+            embed_params = max(embed_params, p.numel())
+    heads = cfg("num_attention_heads")
+    hidden = cfg("hidden_size")
+    return {
+        "n_params": n_params,
+        "embed_params": embed_params,     # the output layer (tied with the embedding)
+        "vocab_size": vocab,
+        "hidden_size": hidden,
+        "num_layers": cfg("num_hidden_layers"),
+        "num_attention_heads": heads,
+        "num_key_value_heads": cfg("num_key_value_heads", heads),
+        "head_dim": cfg("head_dim", hidden // heads if heads else 0),
+    }
 
 
 def kv_layout(worker):
