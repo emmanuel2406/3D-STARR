@@ -19,6 +19,8 @@ def add_engine_args(p: argparse.ArgumentParser):
     p.add_argument("--gpu-mem", type=float, default=0.9, help="gpu_memory_utilization")
     p.add_argument("--kv-cache-bytes", type=int, help="fix the KV pool size in bytes")
     p.add_argument("--max-num-seqs", type=int)
+    p.add_argument("--max-batched-tokens", type=int,
+                   help="tokens the scheduler may run per engine step (vLLM default: 8192)")
     p.add_argument("--no-prefix-caching", action="store_true")
     p.add_argument("--seed", type=int, default=0)
 
@@ -38,7 +40,8 @@ def build_engine(a):
     )
     for name, val in (("quantization", a.quantization), ("max_model_len", a.max_model_len),
                       ("kv_cache_memory_bytes", a.kv_cache_bytes),
-                      ("max_num_seqs", a.max_num_seqs)):
+                      ("max_num_seqs", a.max_num_seqs),
+                      ("max_num_batched_tokens", getattr(a, "max_batched_tokens", None))):
         if val is not None:
             kw[name] = val
     return LLMEngine.from_engine_args(EngineArgs(**kw), enable_multiprocessing=False)

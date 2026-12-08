@@ -108,6 +108,10 @@ def main(argv=None):
     add_engine_args(p)
     a = p.parse_args(argv)
     a.no_prefix_caching = True   # every sequence gets its own KV
+    if a.max_batched_tokens is None:
+        # Prefill every sequence in one engine step if it fits: under NVBit each step
+        # costs minutes, and staggered prefills delay the first full decode step.
+        a.max_batched_tokens = max(8192, a.batch * a.context)
     os.makedirs(a.out, exist_ok=True)
 
     tracer = DryTracer() if a.dry_run else NvbitTracer()
@@ -117,7 +121,11 @@ def main(argv=None):
     tap = EngineTap(engine, weights_bytes=wbytes)
     tok = engine.get_tokenizer()
     vocab, bos = plain_vocab_ids(tok), bos_ids(tok)
-    n_out = a.warmup + 4
+    # A sequence that finishes its prefill early keeps decoding while the others are
+    # still prefilling, so it needs enough output tokens to still be running when the
+    # last one joins (its context is then a few tokens longer than --context).
+    prefill_steps = -(-a.batch * a.context // a.max_batched_tokens) + 1
+    n_out = a.warmup + 4 + 2 * prefill_steps + a.batch
     if a.context + n_out > engine.model_config.max_model_len:
         raise SystemExit(f"--context {a.context} + {n_out} output tokens exceeds the "
                          f"model's {engine.model_config.max_model_len}-token limit")
@@ -132,8 +140,14 @@ def main(argv=None):
 
     while full_decode_steps() < a.warmup:
         if not engine.has_unfinished_requests():
-            raise SystemExit("requests finished before the warm-up was done")
+            raise SystemExit("requests finished before all of them were decoding together: "
+                             "raise --max-batched-tokens so the prefill takes fewer steps")
+        n_rows = len(tap.rows)
         engine.step()
+        if len(tap.rows) > n_rows:
+            r = tap.rows[-1]
+            print(f"[lead-in step {r['step']}] {r['phase']} prefill_tokens={r['prefill_tokens']} "
+                  f"decode_seqs={r['decode_seqs']}/{a.batch}", flush=True)
 
     state = {}
 
