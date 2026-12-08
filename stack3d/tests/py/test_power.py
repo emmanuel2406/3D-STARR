@@ -270,3 +270,84 @@ def test_cli_reports_bad_input(tmp_path, capsys):
     assert pm.main(["run", "--run-dir", str(run), "--out", str(tmp_path / "o"),
                     "--params", str(bad)]) == 2
     assert "unknown parameter" in capsys.readouterr().err
+
+
+def test_cli_takes_channel_count_from_the_simulator_config(tmp_path):
+    run = write_run(tmp_path, synthetic_run()[:20])
+    cfg = tmp_path / "gpgpusim.config"
+    cfg.write_text("-gpgpu_n_mem 48\n-gpgpu_clock_domains 1980:3960:3960:3106\n")
+    out = tmp_path / "power"
+    assert pm.main(["run", "--run-dir", str(run), "--out", str(out),
+                    "--gpgpusim-config", str(cfg)]) == 0
+    summary = json.loads((out / "power_summary.json").read_text())
+    assert summary["params"]["stack"]["channels_per_layer"] == 12   # 48 channels / 4 dies
+    dram = pm.DEFAULT_PARAMS["dram"]
+    assert summary["dram_breakdown_w"]["bg"][0] == pytest.approx(
+        12 * dram["idd3n_a"] * dram["vdd"], abs=1e-4)
+    # 48 channels do not split evenly over 5 dies
+    assert pm.main(["run", "--run-dir", str(run), "--out", str(out), "--n-layers", "5",
+                    "--gpgpusim-config", str(cfg)]) == 2
+
+
+def jumpy_run(period=0.065, pause=0.002, **kw):
+    """synthetic_run as an A100 logs it: the energy counter only moves every
+    `period` seconds, and each step is followed by `pause` seconds of scheduling."""
+    rows = synthetic_run(**kw)
+    wall = true_e = 0.0
+    jumps = []                      # (time, counter value) at each counter update
+
+    def counter(t):
+        return max((e for tj, e in jumps if tj <= t), default=0.0)
+
+    def advance(dt, power):
+        nonlocal wall, true_e
+        end = wall + dt
+        nxt = (int(wall / period) + 1) * period
+        while nxt <= end:
+            jumps.append((nxt, true_e + power * (nxt - wall)))
+            nxt += period
+        true_e += power * dt
+        wall = end
+
+    for r in rows:
+        r["exec_s"] = r["dt_s"]
+        before = counter(wall)
+        advance(r["dt_s"], r["gpu_energy_j"] / r["dt_s"])
+        r["gpu_energy_j"] = counter(wall) - before       # what one step sees
+        r["wall_s"], r["gpu_energy_total_j"] = wall, counter(wall)
+        advance(pause, 80.0)
+    return rows
+
+
+def test_calibrate_uses_the_running_energy_total():
+    rows = jumpy_run()
+    assert sum(r["gpu_energy_j"] == 0 for r in rows) > len(rows) / 4   # most steps see no jump
+    ws = pm.windows(rows, DIMS, 2.0)
+    # nothing is lost: the windows hold the energy of the time they span (one jump of slack)
+    _, rep = pm.calibrate([(rows, META)], PARAMS, window_s=2.0)
+    assert rep["windows"] == len(ws) and rep["mean_abs_error_w"] < 15
+    # The design point is matched to the power while executing, which is above the
+    # wall-clock average because the pauses between steps only draw the static power.
+    assert 0.9 < rep["exec_share"] < 1.0
+    assert rep["gpu_peak_w"] == pytest.approx(rep["gpu_exec_power_w"]["max"])
+    assert rep["gpu_exec_power_w"]["mean"] > rep["gpu_window_power_w"]["mean"]
+    span = sum(w["dt"] for w in ws)
+    truth = sum(80.0 * r["exec_s"] + 2e-12 * pm.step_flops(r, DIMS)
+                + 3e-10 * pm.step_bytes(r) for r in rows)
+    total_wall = rows[-1]["wall_s"]
+    assert sum(w["e"] for w in ws) / span == pytest.approx(
+        (truth + 80.0 * 0.002 * len(rows)) / (total_wall + 0.002), rel=0.03)
+    # the per-step changes miss every jump that lands in a pause between two steps
+    assert sum(r["gpu_energy_j"] for r in rows) < rows[-1]["gpu_energy_total_j"] - 1.0
+    # logs without the running total still calibrate, from the per-step changes
+    for r in rows:
+        r["gpu_energy_total_j"] = r["wall_s"] = None
+    assert len(pm.windows(rows, DIMS, 2.0)) >= 4
+
+
+def test_windows_break_at_long_pauses():
+    rows = jumpy_run()
+    for r in rows[200:]:
+        r["wall_s"] += 5.0            # the driver stalled for 5 s before step 200
+    ws = pm.windows(rows, DIMS, 1.0)
+    assert all(w["dt"] < 1.5 for w in ws)       # the stall is in no window

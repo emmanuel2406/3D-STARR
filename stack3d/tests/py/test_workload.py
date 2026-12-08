@@ -222,3 +222,64 @@ def test_write_ranges_rejects_overlap(tmp_path):
     with pytest.raises(kv_ranges.RangeError):
         kv_ranges.write_ranges_csv([(0, 0x100, "weights", "a"), (0x80, 0x180, "other", "b")],
                                    tmp_path / "r.csv")
+
+
+# ------------------------------------------------------- trace_decode lead-in
+def test_lead_in_plan_prefills_in_one_step_by_default():
+    import trace_decode as td
+    # batch 16 x 4096 tokens does not fit vLLM's default 8192-token step: raise the budget
+    budget, n_out = td.lead_in_plan(16, 4096, warmup=3)
+    assert budget == 16 * 4096
+    # every sequence is still running after the lead-in and the traced step
+    assert n_out >= 3 + 1 + 1
+    # small jobs keep vLLM's default budget
+    assert td.lead_in_plan(1, 512, warmup=3)[0] == 8192
+
+
+def test_lead_in_plan_staggered_prefill_keeps_early_sequences_alive():
+    import trace_decode as td
+    batch, context, warmup, budget = 16, 4096, 3, 8192
+    _, n_out = td.lead_in_plan(batch, context, warmup, max_batched_tokens=budget)
+    # The first sequence starts decoding after its own prefill step and must still be
+    # decoding when the last sequence has prefilled, through the warm-up and the
+    # traced step.
+    prefill_steps = -(-batch * context // budget)
+    assert n_out >= prefill_steps + warmup + 1
+
+
+# ------------------------------------------------- KV bytes per step (engine_tap)
+def _gemma_groups():
+    # Gemma 2 2B in bf16 on vLLM: 13 local + 13 global layers, 16-token blocks,
+    # 53,248 B of KV per token in each group (from step.json of the A100 traces).
+    kw = dict(n_layers=13, block_tokens=16, block_bytes=851968)
+    return (GroupInfo(gid=0, cls="local_kv", window=4096, **kw),
+            GroupInfo(gid=1, cls="global_kv", window=0, **kw))
+
+
+@pytest.mark.parametrize("batch,n_computed,blocks,local_read,global_read,written", [
+    # measured with check_trace.py on the two A100 decode-step traces
+    (1, 515, 33, 54_951_936, 27_475_968, 53_248),             # batch 1, context 512
+    (16, 4099, 257, 6_986_137_600, 3_493_068_800, 851_968),   # batch 16, context 4096
+])
+def test_kv_step_bytes_match_the_traced_decode_steps(batch, n_computed, blocks, local_read,
+                                                     global_read, written):
+    import engine_tap as et
+    local, glob = _gemma_groups()
+    for g, want in ((local, local_read), (glob, global_read)):
+        r, w = et.kv_step_bytes(g, n_computed, 1, blocks, blocks)
+        assert (batch * r, batch * w) == (want, written)
+
+
+def test_kv_step_bytes_dropped_window_blocks_are_not_read():
+    import engine_tap as et
+    local, glob = _gemma_groups()
+    # 8,000 tokens so far + 1 new: 501 blocks, of which the sliding-window group
+    # has dropped the first 244 (null blocks stay in its list).
+    r_local, _ = et.kv_step_bytes(local, 8000, 1, 501, 257)
+    r_glob, _ = et.kv_step_bytes(glob, 8000, 1, 501, 501)
+    assert r_glob == 8001 * 53248
+    assert r_local == 2 * (8001 - 244 * 16) * 53248
+    # same answer if the block list simply got shorter instead of holding nulls
+    assert et.kv_step_bytes(local, 8000, 1, 257, 257)[0] <= 2 * 257 * 16 * 53248
+    # a prefill chunk reads back what it writes
+    assert et.kv_step_bytes(glob, 0, 512, 32, 32) == (512 * 53248, 512 * 53248)

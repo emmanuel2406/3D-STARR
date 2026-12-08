@@ -22,8 +22,11 @@ Accel-Sim's post-traces-processing.
 
 The whole decode step is traced, all layers plus the final norm and output
 layer, so the trace contains the tied embedding matrix (about 23% of Gemma 2
-2B's weight bytes). run_trace.py --layer-simulation --layer-classes 2 then
-simulates one local and one global layer and scales.
+2B's weight bytes). run_trace.py --layer-simulation then simulates one local +
+global layer pair and scales by 13. Do NOT add --layer-classes 2: local and
+global layers launch different kernels, so the tool already finds the pair as
+its repeating block (111 kernels at batch 1, 115 at batch 16) and refuses to
+split 13 repeats into 2 classes.
 """
 import argparse
 import ctypes
@@ -69,6 +72,22 @@ class DryTracer:
         pass
 
 
+def lead_in_plan(batch, context, warmup, max_batched_tokens=None):
+    """(scheduler token budget, output tokens per sequence) for the lead-in.
+
+    The budget defaults to batch * context so every sequence prefills in one
+    engine step: under NVBit each step costs minutes, and staggered prefills
+    delay the first step in which all sequences decode together. A sequence that
+    finishes its prefill early keeps decoding while the others are still
+    prefilling, so each one gets enough output tokens to still be running when
+    the last one joins (its context is then a few tokens longer than `context`).
+    """
+    if max_batched_tokens is None:
+        max_batched_tokens = max(8192, batch * context)
+    prefill_steps = -(-batch * context // max_batched_tokens) + 1
+    return max_batched_tokens, warmup + 4 + 2 * prefill_steps + batch
+
+
 def collect_ranges(engine, tap, weight_rows):
     """ranges.csv rows for the current block table."""
     from engine_tap import kv_layout
@@ -108,24 +127,17 @@ def main(argv=None):
     add_engine_args(p)
     a = p.parse_args(argv)
     a.no_prefix_caching = True   # every sequence gets its own KV
-    if a.max_batched_tokens is None:
-        # Prefill every sequence in one engine step if it fits: under NVBit each step
-        # costs minutes, and staggered prefills delay the first full decode step.
-        a.max_batched_tokens = max(8192, a.batch * a.context)
+    a.max_batched_tokens, n_out = lead_in_plan(a.batch, a.context, a.warmup,
+                                               a.max_batched_tokens)
     os.makedirs(a.out, exist_ok=True)
 
     tracer = DryTracer() if a.dry_run else NvbitTracer()
     engine = build_engine(a)
-    from engine_tap import EngineTap
+    from engine_tap import KV_READS_PER_STEP, EngineTap
     weight_rows, wbytes = weights_info(engine)
     tap = EngineTap(engine, weights_bytes=wbytes)
     tok = engine.get_tokenizer()
     vocab, bos = plain_vocab_ids(tok), bos_ids(tok)
-    # A sequence that finishes its prefill early keeps decoding while the others are
-    # still prefilling, so it needs enough output tokens to still be running when the
-    # last one joins (its context is then a few tokens longer than --context).
-    prefill_steps = -(-a.batch * a.context // a.max_batched_tokens) + 1
-    n_out = a.warmup + 4 + 2 * prefill_steps + a.batch
     if a.context + n_out > engine.model_config.max_model_len:
         raise SystemExit(f"--context {a.context} + {n_out} output tokens exceeds the "
                          f"model's {engine.model_config.max_model_len}-token limit")
@@ -175,6 +187,7 @@ def main(argv=None):
         "ranges": len(rows),
         "range_bytes": kv_ranges.class_bytes(rows),
         "kv_groups": [vars(g) | {"token_bytes": g.token_bytes} for g in tap.groups],
+        "kv_reads_per_step": KV_READS_PER_STEP,
         "traces_folder": os.environ.get("TRACES_FOLDER", "./traces"),
     }
     with open(os.path.join(a.out, "step.json"), "w") as f:

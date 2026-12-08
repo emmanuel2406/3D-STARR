@@ -144,6 +144,10 @@ python3 stack3d/tools/run_trace.py run --trace-dir <trace_dir> --name my_run \
 
 - `--layer-simulation` simulates one layer per layer type and scales; `--layer-classes 2` is for
   Gemma 2's alternating local/global layers. Drop both to simulate every layer.
+  **For traces made by `trace_decode.sh`, use `--layer-simulation` without `--layer-classes`:**
+  local and global layers launch different kernels there, so the tool finds a local + global
+  pair as its repeating block (13 repeats) and `--layer-classes 2` stops with "13 layers are
+  not divisible into 2 classes". Check with `run_trace.py plan --trace-dir <dir> --layer-simulation`.
 - `--parallel-kernels` runs each kernel separately. It is refused until
   `run_trace.py validate` passes for that trace (it failed on prefill, so prefer sequential).
 - Output: `../3D-STARR-build/runs/my_run/aggregate.log`, in the simulator's own stats format.
@@ -209,13 +213,24 @@ python3 stack3d/workload/serve_trace.py --workload workload.jsonl --out run_dir/
 
 | File | One row per | Main columns |
 |---|---|---|
-| `traffic.csv` | engine step (or idle gap) | `t_start_s`, `dt_s`, `phase`, `prefill_tokens`, `decode_seqs`, `weights_read_bytes`, `{local,global}_kv_read_bytes`, `{local,global}_kv_write_bytes`, live / new / reread / evicted block counts, `attn_pairs`, `gpu_energy_j` (NVML) |
+| `traffic.csv` | engine step (or idle gap) | `t_start_s`, `dt_s`, `phase`, `prefill_tokens`, `decode_seqs`, `weights_read_bytes`, `{local,global}_kv_read_bytes`, `{local,global}_kv_write_bytes`, live / new / reread / evicted block counts, `attn_pairs`, `gpu_energy_j`, `wall_s`, `gpu_energy_total_j` (NVML) |
 | `kv_idle.csv` | group of KV blocks unread for more than one step | `class`, `n_blocks`, `bytes`, `idle_s`, `ended_by` (`reread`, `evicted`, `end`) |
 | `meta.json` | run | model, KV groups (class, layers, bytes per token), weight bytes, totals |
 
 Only `reread` gaps can turn a bit flip into a wrong answer; `evicted` data was overwritten
-before anyone read it. KV read bytes are first-order (each step reads the KV of every token
-it attends to, once); step 9 measures the real traffic.
+before anyone read it.
+
+KV read bytes are an estimate from token and block counts, not a measurement: a step reads
+the KV of every live token, the ones it writes included, and local (sliding-window) layers
+read it twice. That rule comes from the two traced decode steps below and matches them to
+the byte; prefill steps were not traced and are assumed to follow it. Step 9 measures the
+real traffic.
+
+`gpu_energy_j` is the change of the GPU's NVML energy counter over one step. The counter
+moves about every 65 ms on an A100, so for a 20 ms step it is usually 0 and sometimes a
+whole jump: do not read it per step. `gpu_energy_total_j` is the counter's running total at
+the end of each step and `wall_s` the wall-clock time; the power model calibrates on
+differences of those over a second or more.
 
 ### 4b. Trace run → `kernelslist.g`, `*.tracez`, `ranges.csv`
 
@@ -248,20 +263,30 @@ bf16), one decode step each, checked with `check_trace.py`:
 | time: traced step / whole job | 20 min / 31 min | 37 min / 52 min |
 | `.tracez` size | 2.4 GB | 4.5 GB |
 | weights read (predicted 5,228,683,776) | 5,228,688,384 | 5,228,757,504 |
-| global KV read / predicted | 27,475,968 / 27,422,720 | 3,493,068,800 / 3,492,216,832 |
-| local KV read / predicted | 54,951,936 / 27,422,720 | 6,986,137,600 / 3,489,660,928 |
-| KV written per class / predicted | 53,248 / 53,248 | 851,968 / 851,968 |
+| global KV read / `traffic.csv` estimate | 27,475,968 / 27,475,968 | 3,493,068,800 / 3,493,068,800 |
+| local KV read / `traffic.csv` estimate | 54,951,936 / 54,951,936 | 6,986,137,600 / 6,986,137,600 |
+| KV written per class / estimate | 53,248 / 53,248 | 851,968 / 851,968 |
 
-Weights are read exactly once per step whatever the batch, global KV reads and all KV
-writes match the prediction, and every listed byte of weights and live KV is touched.
-Local (sliding-window) layers read their KV **twice** per step in both traces, so the
-first-order local KV read bytes in `traffic.csv` are 2x too low for this vLLM version;
-step 9 should take KV traffic from the trace. At batch 16 / context 4096 a step moves
-10.5 GB of KV against 5.2 GB of weights; at batch 1 / context 512 KV is 1.5% of the traffic.
+Weights are read exactly once per step whatever the batch, and every listed weight byte and
+every KV token written so far is touched (97.7% of the live KV blocks at batch 1: the last
+block is partly filled). Each layer reads the KV of all live tokens, including the token
+written in the same step; global layers read it once and local (sliding-window) layers
+**twice**, in both traces. Local layers are not cut at the 4,096-token window: they read
+every block vLLM still holds, and vLLM drops a block only once all of it is outside the
+window. The `traffic.csv` estimate uses exactly this rule (`engine_tap.kv_step_bytes`), so
+it equals the traced bytes at both points; the earlier estimate (earlier tokens only, once,
+cut at the window) was 2x low for local KV. At batch 16 / context 4096 a step moves 10.5 GB
+of KV against 5.2 GB of weights; at batch 1 / context 512 KV is 1.5% of the traffic.
 
 For batches whose prompts do not fit one engine step, `trace_decode.py` raises the
 scheduler's token budget (`--max-batched-tokens`, default batch x context) so all
 sequences prefill together and reach a full decode step.
+
+In the simulator, both traces have the same shape: 13 kernels of prologue, one local +
+global layer pair repeated 13 times (111 kernels at batch 1, 115 at batch 16), and 22
+kernels of epilogue (final norm and output layer). `run_trace.py --layer-simulation`
+finds this by itself and simulates 146 or 150 kernels instead of all of them. The traces
+were made on an A100 (`-binary version = 80`), which the simulator accepts.
 
 #### On a Slurm cluster (FASRC)
 
@@ -324,18 +349,36 @@ python3 stack3d/power/power_model.py run --run-dir run_dir/ --out power_dir/    
   mix you report.
 - **A100 calibration** (`stack3d/power/logic_params_a100.json`, pass it with `--params`):
   fitted on an A100 80 GB (FASRC) to two Gemma 2 2B serving runs, a chat mix (790 requests,
-  9,704 steps) and a prefill-heavy mix (175 requests of ~1,900 prompt tokens). 263 one-second
-  windows, R² 0.62, mean error 24 W; the GPU's highest window (339 W) maps to the 330 W design
-  point (scale 0.975). Measured GPU power: decode 217 W, prefill 219 W, mixed steps 249 W.
-  With these coefficients the chat run gives compute 187 W + SRAM 18 W in decode (205 W
-  against 211 W measured after scaling) and 278 W + 17 W in mixed steps; DRAM is 1.0 W per
-  die idle and 3.2 W per die in decode (4 dies, data spread evenly, 3.9 µs refresh).
-  The fitted active power (88 W) is below the 98 W measured right after model load, so idle
-  and active static power are equal in this file.
+  9,726 steps) and a prefill-heavy mix (175 requests of ~1,900 prompt tokens). 179
+  two-second windows, R² 0.97, mean error 3.5 W. GPU fit: 106 W all the time while serving
+  (98 W measured idle after model load), plus 2.1 pJ per FLOP and 0.22 nJ per byte moved.
+  The GPU was inside a step 72% of the wall-clock time (the rest is vLLM scheduling the next
+  step); averaged over wall-clock time it drew 187 W, and 219 W while executing. The highest
+  executing power over the windows (345 W) maps to the 330 W design point (scale 0.957).
+  With these coefficients the chat run gives compute 181 W + SRAM 17 W in decode (198 W
+  against 203 W measured after scaling) and 276 W + 17 W in mixed steps; idle is 85 W + 9 W;
+  DRAM is 1.0 W per die idle and 3.6 W per die in decode (4 dies, 8 channels per die, data
+  spread evenly, 3.9 µs refresh). Only the decode figure can be compared per phase: the
+  energy counter moves every 65 ms, too coarse to split single prefill or mixed steps from
+  their neighbours, so those are checked through the window fit only.
+- **How the calibration measures energy.** It differences the NVML energy counter's running
+  total (`gpu_energy_total_j`) over windows of `--window` seconds (default 2) of wall-clock
+  time, and fits `E = active·t_wall + e_flop·FLOPs + e_byte·bytes`. `active` therefore
+  includes the pauses between steps, and the design point is matched to the power while
+  executing, because `run` models back-to-back steps. Summing the per-step `gpu_energy_j`
+  instead (the fallback for logs without the running total) misses counter updates that fall
+  between steps: on the same workloads it gave R² 0.62 and 24 W mean error.
 - The per-byte energy is split between compute and SRAM in proportion to their caps (9% to
   SRAM); `--sram-byte-share` changes it. A 50/50 split pinned SRAM at its cap on A100 decode
   steps and lost a fifth of the measured power.
 - Stack and energy parameters (`channels_per_layer`, `bytes_per_act`, DRAM currents, caps) are
   in `DEFAULT_PARAMS`; override any of them with `--params file.json`.
+- **Channels per die must match the simulator.** `collect_results.py` charges background and
+  refresh energy per channel of the simulator config, so pass that config with
+  `--gpgpusim-config`: channels per die become its `-gpgpu_n_mem` / layers (12 for
+  SM90_H200 and 10 for SM80_A100 with 4 dies). Without it the default is 8, which is what
+  the DRAM numbers above use; background and refresh power scale with this count.
+- `P_dram_L0_W` is the die next to the logic die (DRAM 1, the hottest), the same layer
+  numbering as `placement.csv` and `refresh_per_layer.csv`.
 
 Tests: `python3 -m pytest stack3d/tests/py/test_power.py`.

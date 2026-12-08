@@ -2,6 +2,7 @@
 """Step 5: power per heat source from the step 4a traffic log. Pure Python.
 
   power_model.py run --run-dir RUN/ --out POWER/ [--params p.json] [--n-layers 4]
+        [--gpgpusim-config gpgpusim.config]
         [--placement placement.csv --placement-id A]
         [--refresh refresh_per_layer.csv --controller per-layer] [--dt 0.1]
   power_model.py calibrate --run-dir RUN/ [RUN2/ ...] --out logic_params.json
@@ -28,8 +29,9 @@ Logic die, from the work the step did:
   FLOPs = 2 * body_params * tokens + 2 * output_layer_params * requests
           + 4 * heads * head_dim * attention_pairs
   THE DEFAULT LOGIC COEFFICIENTS ARE PLACEHOLDERS. `calibrate` fits them to the
-  GPU energy NVML measured during the run (traffic.csv column gpu_energy_j) and
-  rescales the result to the design point (compute cap + SRAM cap).
+  GPU energy NVML measured during the run (traffic.csv columns
+  gpu_energy_total_j and wall_s; see windows()) and rescales the result to the
+  design point (compute cap + SRAM cap).
 
 Outputs of `run`:
   power_steps.csv    one row per traffic row: power of every source in that step
@@ -104,8 +106,10 @@ def read_traffic(path):
             row["phase"] = r["phase"]
             row["t_start_s"] = float(r["t_start_s"])
             row["dt_s"] = float(r["dt_s"])
-            e = r.get("gpu_energy_j", "")
-            row["gpu_energy_j"] = float(e) if e not in ("", None) else None
+            for k in ("gpu_energy_j", "wall_s", "gpu_energy_total_j"):
+                v = r.get(k, "")
+                row[k] = float(v) if v not in ("", None) else None
+            row["exec_s"] = float(r.get("exec_s") or row["dt_s"])
             rows.append(row)
     if not rows:
         raise PowerError(f"{path}: no rows")
@@ -248,7 +252,10 @@ def flat(step, n_layers):
 
 def bin_trace(steps, n_layers, dt):
     """Average power per fixed time bin. A step's energy is spread evenly over
-    its own duration, so the sum of P*dt over bins equals the sum over steps."""
+    its own duration, so the sum of P*dt over bins equals the sum over steps.
+    The run usually ends partway through the last bin: that bin's power is its
+    energy over the full bin width, so it reads low (the third item of each
+    result is the time the bin really covers)."""
     if dt <= 0:
         raise PowerError("--dt must be > 0")
     t_end = max(s["t_start_s"] + s["dt_s"] for s in steps)
@@ -384,17 +391,64 @@ def nnls(xs, ys):
     return best[1], best[0]
 
 
+MAX_GAP_S = 0.05   # a pause between steps longer than this ends a calibration window
+
+
 def windows(rows, dims, min_s):
-    """Group consecutive busy steps into windows of at least min_s seconds. The
-    NVML energy counter only updates about every 0.1 s, so single steps are noise."""
+    """Calibration windows of at least min_s seconds: time, FLOPs, bytes, energy.
+
+    The NVML energy counter moves in jumps (about every 65 ms on an A100), so one
+    step's change is mostly 0 and now and then a whole jump. With the counter's
+    running total in the log (gpu_energy_total_j, wall_s) a window is the
+    difference of two readings over the wall-clock time between them, which
+    loses nothing. Logs without those columns fall back to summing the per-step
+    changes, which drops every jump that lands between two steps.
+
+    "dt" is the window's wall-clock length and "exec" the part of it the GPU
+    spent inside steps; the rest is the driver scheduling the next step (about
+    a quarter of the time for 20 ms decode steps)."""
+    if any(r.get("gpu_energy_total_j") is not None for r in rows):
+        return _windows_total(rows, dims, min_s)
+    return _windows_per_step(rows, dims, min_s)
+
+
+def _windows_total(rows, dims, min_s):
+    out, cur, prev = [], None, None
+    for r in rows:
+        # Simulated idle gaps are skipped on the wall clock: the next step follows at once.
+        if (r["phase"] == "idle" or r.get("gpu_energy_total_j") is None
+                or r.get("wall_s") is None):
+            continue
+        if prev is not None:
+            pause = r["wall_s"] - prev["wall_s"] - r["exec_s"]
+            if pause > MAX_GAP_S:      # no reading at the start of this step: skip it
+                cur = None
+            else:
+                if cur is None:
+                    cur = {"t0": prev["wall_s"], "e0": prev["gpu_energy_total_j"],
+                           "flops": 0.0, "bytes": 0.0, "exec": 0.0}
+                cur["flops"] += step_flops(r, dims)
+                cur["bytes"] += step_bytes(r)
+                cur["exec"] += r["exec_s"]
+                if r["wall_s"] - cur["t0"] >= min_s:
+                    out.append({"dt": r["wall_s"] - cur["t0"], "exec": cur["exec"],
+                                "flops": cur["flops"], "bytes": cur["bytes"],
+                                "e": r["gpu_energy_total_j"] - cur["e0"]})
+                    cur = None
+        prev = r
+    return out
+
+
+def _windows_per_step(rows, dims, min_s):
     out, cur = [], None
     for r in rows:
         if r["phase"] == "idle" or r["gpu_energy_j"] is None or r["dt_s"] <= 0:
             cur = None
             continue
         if cur is None:
-            cur = {"dt": 0.0, "flops": 0.0, "bytes": 0.0, "e": 0.0}
+            cur = {"dt": 0.0, "exec": 0.0, "flops": 0.0, "bytes": 0.0, "e": 0.0}
         cur["dt"] += r["dt_s"]
+        cur["exec"] += r["dt_s"]
         cur["flops"] += step_flops(r, dims)
         cur["bytes"] += step_bytes(r)
         cur["e"] += r["gpu_energy_j"]
@@ -404,9 +458,15 @@ def windows(rows, dims, min_s):
     return out
 
 
-def calibrate(runs, params, window_s=1.0, gpu_peak_w=None, sram_byte_share=None):
+def calibrate(runs, params, window_s=2.0, gpu_peak_w=None, sram_byte_share=None):
     """Fit E = active*dt + e_flop*FLOPs + e_byte*bytes to the measured GPU energy
     and rescale to the design point. `runs` is a list of (rows, meta).
+
+    dt is wall-clock time, so `active` is the power the GPU draws all the time
+    while serving, between steps too, and the other two terms are the energy a
+    step adds. `run` applies them to back-to-back steps (dt = GPU time of the
+    step), so the design point is matched to the GPU's power WHILE EXECUTING:
+    a window's energy minus `active` over its pauses, divided by its GPU time.
 
     Returns (logic parameter groups, report)."""
     ws, idle = [], []
@@ -426,11 +486,12 @@ def calibrate(runs, params, window_s=1.0, gpu_peak_w=None, sram_byte_share=None)
     mean = sum(ys) / len(ys)
     sst = sum((y - mean) ** 2 for y in ys) or 1.0
     powers = [w["e"] / w["dt"] for w in ws]
+    exec_powers = [active + (w["e"] - active * w["dt"]) / w["exec"] for w in ws if w["exec"] > 0]
     if idle:
         gpu_idle = min(sum(idle) / len(idle), active)
     else:   # no idle measurement: keep the default idle-to-active ratio
         gpu_idle = active * params["compute"]["idle_w"] / params["compute"]["active_w"]
-    peak = gpu_peak_w or max(powers)
+    peak = gpu_peak_w or max(exec_powers)
     comp_cap, sram_cap = params["compute"]["cap_w"], params["sram"]["cap_w"]
     k = (comp_cap + sram_cap) / peak          # GPU watts -> design-point watts
     r = sram_cap / (comp_cap + sram_cap)      # SRAM share of the static power
@@ -452,6 +513,10 @@ def calibrate(runs, params, window_s=1.0, gpu_peak_w=None, sram_byte_share=None)
         "gpu_idle_w": gpu_idle, "gpu_peak_w": peak,
         "gpu_window_power_w": {"min": min(powers), "mean": sum(powers) / len(powers),
                                "max": max(powers)},
+        "gpu_exec_power_w": {"min": min(exec_powers),
+                             "mean": sum(exec_powers) / len(exec_powers),
+                             "max": max(exec_powers)},
+        "exec_share": sum(w["exec"] for w in ws) / sum(w["dt"] for w in ws),
         "r2": 1.0 - sse / sst,
         "mean_abs_error_w": sum(abs(y - sum(c * x for c, x in zip((active, e_flop, e_byte), xr)))
                                 / xr[0] for xr, y in zip(xs, ys)) / len(ws),
@@ -467,6 +532,13 @@ def cmd_run(a):
         override.setdefault("stack", {})["n_layers"] = a.n_layers
     params = merge_params(DEFAULT_PARAMS, override)
     n = params["stack"]["n_layers"]
+    if a.gpgpusim_config:
+        # Same channel count as the simulator, whose energy report
+        # (collect_results.py) charges background and refresh per channel.
+        n_mem = int(prep.read_config_option(a.gpgpusim_config, "-gpgpu_n_mem"))
+        if n_mem % n:
+            raise PowerError(f"-gpgpu_n_mem {n_mem} is not divisible by {n} layers")
+        params["stack"]["channels_per_layer"] = n_mem // n
     rows, meta = load_run(a.run_dir)
     placement = prep.read_placement(a.placement, a.placement_id, n) if a.placement else None
     trefi = prep.read_refresh(a.refresh, a.controller, n) if a.refresh else None
@@ -501,6 +573,9 @@ def main(argv=None):
     r.add_argument("--out", required=True)
     r.add_argument("--params", help="JSON overriding DEFAULT_PARAMS groups")
     r.add_argument("--n-layers", type=int)
+    r.add_argument("--gpgpusim-config",
+                   help="the simulator's gpgpusim.config for step 9: sets channels per die "
+                        "to its -gpgpu_n_mem / layers (default: channels_per_layer = 8)")
     r.add_argument("--placement", help="placement.csv (stack3d_prep format)")
     r.add_argument("--placement-id", default="A")
     r.add_argument("--refresh", help="refresh_per_layer.csv (stack3d_prep format)")
@@ -512,9 +587,12 @@ def main(argv=None):
     c.add_argument("--run-dir", required=True, nargs="+")
     c.add_argument("--out", required=True)
     c.add_argument("--params")
-    c.add_argument("--window", type=float, default=1.0, help="seconds per fit window")
+    c.add_argument("--window", type=float, default=2.0,
+                   help="seconds per fit window (the NVML energy counter moves about every "
+                        "65 ms, so short windows are noisy)")
     c.add_argument("--gpu-peak-w", type=float,
-                   help="GPU power that maps to the design-point cap (default: highest window)")
+                   help="GPU power that maps to the design-point cap (default: the highest "
+                        "power while executing over the fit windows)")
     c.add_argument("--sram-byte-share", type=float,
                    help="share of the per-byte energy given to the SRAM strip "
                         "(default: SRAM's share of the power caps)")

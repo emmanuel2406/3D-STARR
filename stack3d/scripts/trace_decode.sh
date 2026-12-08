@@ -9,7 +9,7 @@
 # vLLM (PYTHON=..., default python3), and the tracer built once:
 #   (cd accel-sim-framework/util/tracer_nvbit && ./install_nvbit.sh && make)
 #
-# Output in <out_dir>: ranges.csv, step.json, traces/kernelslist*.g, traces/*.traceg
+# Output in <out_dir>: ranges.csv, step.json, traces/kernelslist*.g, traces/*.tracez
 set -euo pipefail
 if [ $# -lt 1 ]; then
   sed -n 2,12p "$0"; exit 1
