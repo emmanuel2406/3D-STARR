@@ -1,4 +1,5 @@
-"""3D-STARR steps 4 and 5 on Modal: workload, kernel traces and the power model.
+"""3D-STARR on Modal: workload, kernel traces and the power model (steps 4 and 5), and the
+thermal sweep, thermal model and refresh controller (steps 2, 3 and 6).
 
   modal run --detach stack3d/modal_app/starr.py::<function> [--option value ...]
 
@@ -6,6 +7,7 @@ Functions (CPU unless marked):
   tests                         unit tests (run_tests.sh 0)
   calibrate   [A100]            step 4a serving runs + step 5 fit      -> runs:/<name>/
   trace       [A100]            step 4b decode-step trace (or --dry)   -> traces:/<name>/
+  sweep                         step 2 MFIT sweep of stack designs     -> runs:/thermal/<name>/
   cpu / gpu                     any shell command in the repo, for everything else
 
 Volumes (Volumes v2, shared by the whole workspace):
@@ -15,6 +17,7 @@ Volumes (Volumes v2, shared by the whole workspace):
 
 Inside a function the repo is at /src/3D-STARR and the Python environment with vLLM at
 /opt/env (the exact packages the FASRC traces were made with, see conda-linux-64.lock).
+The CPU image also has scipy, pyyaml, matplotlib, MFIT and SuperLU 7 for steps 2, 3 and 6.
 See README.md, "Running on Modal".
 """
 import hashlib
@@ -92,14 +95,15 @@ def _pack(name, include=(), exclude=()):
 if modal.is_local():
     TRACER_TAR = _pack("tracer", TRACER_SRC)
     LOCK_TAR = _pack("lock", (LOCK,))
+    MFIT_TAR = _pack("mfit", ("MFIT",))
     TOOLS_TAR = _pack("tools", ("stack3d", "README.md"), exclude=(LOCK,))
 else:  # inside a container the image already exists; the paths are not read
-    TRACER_TAR = LOCK_TAR = TOOLS_TAR = __file__
+    TRACER_TAR = LOCK_TAR = MFIT_TAR = TOOLS_TAR = __file__
 
 # ------------------------------------------------------------------------- images
 # Layer order, slowest and most stable first: system packages, the conda environment (GPU
-# image only), the NVBit tracer build, then the Python tools and scripts (a few seconds
-# when they change).
+# image only), the NVBit tracer build, the thermal layer (CPU image only), then the Python
+# tools and scripts (a few seconds when they change).
 base = (
     modal.Image.from_registry("nvidia/cuda:12.4.1-devel-ubuntu22.04", add_python="3.11")
     .apt_install("wget", "curl", "ca-certificates", "build-essential", "git", "zlib1g-dev",
@@ -136,12 +140,34 @@ def _with_tracer(img):
     )
 
 
+def _with_thermal(img):
+    """Steps 2, 3 and 6: scipy, pyyaml and matplotlib, plus MFIT with the SuperLU 7 its solver needs."""
+    return (
+        img.add_local_file(MFIT_TAR, "/src/mfit.tar", copy=True)
+        .run_commands(
+            "apt-get update -q && apt-get install -y -q cmake libblas-dev && rm -rf /var/lib/apt/lists/*",
+            # as MFIT/INSTALL_SuperLU.md; ldconfig lets MFIT's solver find it without LD_LIBRARY_PATH
+            "cd /tmp && curl -Ls https://github.com/xiaoyeli/superlu/archive/refs/tags/v7.0.0.tar.gz | tar -xz"
+            " && cmake -S superlu-7.0.0 -B superlu-build -DBUILD_SHARED_LIBS=TRUE -DCMAKE_BUILD_TYPE=Release"
+            " -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_INSTALL_LIBDIR=lib -Denable_tests=OFF"
+            " -Denable_examples=OFF > /tmp/superlu.log 2>&1"
+            " && make -C superlu-build -j8 install >> /tmp/superlu.log 2>&1 && ldconfig"
+            " && rm -rf superlu-7.0.0 superlu-build && ls -l /usr/local/lib/libsuperlu.so.7",
+            "/usr/local/bin/python -m pip install -q scipy pyyaml matplotlib",
+            f"mkdir -p {REPO} && tar -xf /src/mfit.tar -C {REPO} && rm /src/mfit.tar"
+            f" && cd {REPO}/MFIT && /usr/local/bin/python -c"
+            " \"import ctypes; ctypes.CDLL('c_files/solve_chiplet_ode_slu.so'); print('MFIT solver loads')\"",
+        )
+        .env({"SUPERLU_LIB": "/usr/local/lib", "MPLBACKEND": "Agg"})
+    )
+
+
 def _with_tools(img):
     return img.add_local_file(TOOLS_TAR, "/src/tools.tar", copy=True).run_commands(
         f"tar -xf /src/tools.tar -C {REPO} && rm /src/tools.tar")
 
 
-cpu_image = _with_tools(_with_tracer(base))
+cpu_image = _with_tools(_with_thermal(_with_tracer(base)))
 gpu_image = _with_tools(_with_tracer(_with_env(base)))
 
 
@@ -189,6 +215,23 @@ def cpu(cmd: str):
     """Any shell command in the repo on a CPU container (power model, trace check ...)."""
     try:
         _sh(cmd)
+    finally:
+        _commit()
+
+
+@app.function(image=cpu_image, volumes=VOLUMES, cpu=8.0, memory=102400, timeout=24 * 3600)
+def sweep(name: str = "sweep", only: str = "", jobs: int = 8, args: str = ""):
+    """Step 2: MFIT sweep of stack designs (all 392, or --only REGEX) -> runs:/thermal/<name>/.
+
+    Same resources as stack3d/scripts/thermal_sweep.sbatch (8 cores, 100 GB: 16-high designs
+    need about 12 GB each). Finished designs are skipped, so a rerun continues where it stopped.
+    """
+    out = f"{RUNS}/thermal/{_safe(name)}"
+    sel = f"--only {shlex.quote(only)}" if only else ""
+    try:
+        _sh(f"/usr/local/bin/python stack3d/thermal/sweep.py --out {out} --jobs {int(jobs)} {sel} {args}"
+            " | grep -v 'Power index'",
+            env={"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"})
     finally:
         _commit()
 

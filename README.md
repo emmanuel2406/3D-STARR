@@ -187,7 +187,8 @@ Saved results from the first run are in `stack3d/experiments/results/hbm_stacks_
 
 ## Running on Modal
 
-Steps 4 and 5 (workload, kernel traces, power model) also run on [Modal](https://modal.com), with
+Steps 4 and 5 (workload, kernel traces, power model) and steps 2, 3 and 6 (thermal sweep,
+thermal model, refresh controller) also run on [Modal](https://modal.com), with
 all data on shared volumes so that each of us can work on a different step from the same files. Everything is in
 `stack3d/modal_app/starr.py`; nothing has to be installed or built by hand.
 
@@ -218,6 +219,7 @@ What is there now:
 | `starr-runs:/dry/b1_c512` | the batch 1 dry run repeated on Modal: same ranges and byte counts as on FASRC |
 | `starr-traces:/trace_b1_c512_modal` | the batch 1 trace repeated on Modal (A100-SXM4-80GB) |
 | `starr-runs:/cal_modal` | the calibration repeated on Modal (A100 80GB PCIe): runs, fit, power |
+| `starr-runs:/thermal/modal_check` | step 2 for one design (`N04_kz10_h10000`), made on Modal as a check; the full 392-design sweep has not been run on Modal |
 
 Browse with `modal volume ls starr-runs /steps45`, download with `modal volume get`.
 
@@ -227,7 +229,8 @@ Browse with `modal volume ls starr-runs /steps45`, download with `modal volume g
 | `calibrate --name N` | A100 | step 4a serving runs (chat, prefill) and the step 5 fit | `starr-runs:/N/` |
 | `trace --name N --batch B --context C` | A100 | step 4b decode-step trace with NVBit, post-processing, `check_trace.py` | `starr-traces:/N/` |
 | `trace ... --dry` | A100 | ranges and byte counts only | `starr-runs:/dry/N/` |
-| `cpu --cmd "..."` | CPU | any command in the repo (`power_model.py`, `check_trace.py` ...) | whatever the command writes under `/data` |
+| `sweep [--name N] [--only REGEX]` | CPU (8 cores, 100 GB) | step 2 MFIT sweep; finished designs are skipped on a rerun | `starr-runs:/thermal/N/` (default `sweep`) |
+| `cpu --cmd "..."` | CPU | any command in the repo (`power_model.py`, `check_trace.py`, `thermal_controller.sh` ...) | whatever the command writes under `/data` |
 | `gpu --cmd "..." [--tracer]` | A100 | any command with the vLLM Python (`$PYTHON`) | same |
 
 ```bash
@@ -235,7 +238,14 @@ Browse with `modal volume ls starr-runs /steps45`, download with `modal volume g
 modal run stack3d/modal_app/starr.py::cpu --cmd "python stack3d/power/power_model.py run \
   --run-dir /data/runs/steps45/cal3/chat --out /data/runs/power/chat_default \
   --params stack3d/power/logic_params_a100.json"
+
+# step 2: one design (drop --only for all 392), then steps 5 + 3 + 6 on a serving run
+modal run stack3d/modal_app/starr.py::sweep --only '^N04_kz10_h10000$'
+modal run stack3d/modal_app/starr.py::cpu --cmd "NET=/data/runs/thermal/sweep/net   bash stack3d/scripts/thermal_controller.sh /data/runs/steps45/cal3/chat /data/runs/controller/cal3_chat"
 ```
+
+Without `NET`, `thermal_controller.sh` falls back to the 13 small designs in
+`stack3d/tests/data/nets`.
 
 Both steps were repeated on Modal to check them against FASRC (2026-12-08):
 
@@ -248,10 +258,18 @@ Both steps were repeated on Modal to check them against FASRC (2026-12-08):
   against 106 W, and the peak while executing is 277 W against 345 W.
   `stack3d/power/logic_params_a100.json` is still the FASRC (SXM4) fit.
 
+Steps 2, 3 and 6 were checked on Modal the same day: the MFIT re-run test passes there
+(99 Python tests, none skipped), `sweep` made one design in 8 seconds, and
+`thermal_controller.sh` solved it on the FASRC calibration run
+(`starr-runs:/steps45/cal3/chat`; 60 cases, all converged). The closed-loop mode
+(`controller.py loop`) has not been run on Modal.
+
 How it is put together:
 
 - **Images.** The NVBit tracer and its post-processing tools are built inside the image
-  (`nvidia/cuda:12.4.1-devel`); the simulator is not part of it. The GPU image adds the
+  (`nvidia/cuda:12.4.1-devel`); the simulator is not part of it. The CPU image adds what
+  steps 2, 3 and 6 need: scipy, pyyaml, matplotlib, the vendored `MFIT/` and SuperLU 7.0.0
+  built as in `MFIT/INSTALL_SuperLU.md` (`SUPERLU_LIB=/usr/local/lib`). The GPU image adds the
   Python environment from `stack3d/modal_app/conda-linux-64.lock`: the exact conda packages
   (vLLM 0.32.0, PyTorch 2.13.0, CUDA 13.3) the FASRC traces were made with, so new traces
   stay comparable. The first build takes about 10 minutes; after that only changed layers
