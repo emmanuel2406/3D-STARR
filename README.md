@@ -239,18 +239,29 @@ script checks its address arithmetic against vLLM's tensors and aborts on a mism
 class, the bytes touched, read and written next to what `step.json` predicted.
 
 **Measured on an A100 80 GB** (FASRC, driver 610.57, NVBit 1.8, vLLM 0.32.0, Gemma 2 2B
-bf16, batch 1, context 512): one decode step is 1,478 kernels and 38.9 M memory
-instructions; 20 min to trace, 5 min to post-process; 2.4 GB of `.tracez`.
+bf16), one decode step each, checked with `check_trace.py`:
 
-| class | range bytes | read in trace | predicted read | written | predicted written |
-|---|---|---|---|---|---|
-| weights | 5,228,683,776 | 5,228,688,384 | 5,228,683,776 | 0 | – |
-| global KV | 28,114,944 | 27,475,968 | 27,422,720 | 53,248 | 53,248 |
-| local KV | 28,114,944 | 54,951,936 | 27,422,720 | 53,248 | 53,248 |
+| | batch 1, context 512 | batch 16, context 4096 |
+|---|---|---|
+| kernels in the step | 1,478 | 1,530 |
+| memory instructions | 38.9 M | 37.7 M |
+| time: traced step / whole job | 20 min / 31 min | 37 min / 52 min |
+| `.tracez` size | 2.4 GB | 4.5 GB |
+| weights read (predicted 5,228,683,776) | 5,228,688,384 | 5,228,757,504 |
+| global KV read / predicted | 27,475,968 / 27,422,720 | 3,493,068,800 / 3,492,216,832 |
+| local KV read / predicted | 54,951,936 / 27,422,720 | 6,986,137,600 / 3,489,660,928 |
+| KV written per class / predicted | 53,248 / 53,248 | 851,968 / 851,968 |
 
-Weights are read exactly once and KV writes match exactly. Local (sliding-window) layers
-read their KV **twice** per step, so the first-order local KV read bytes in `traffic.csv`
-are 2x too low for this vLLM version; step 9 should take KV traffic from the trace.
+Weights are read exactly once per step whatever the batch, global KV reads and all KV
+writes match the prediction, and every listed byte of weights and live KV is touched.
+Local (sliding-window) layers read their KV **twice** per step in both traces, so the
+first-order local KV read bytes in `traffic.csv` are 2x too low for this vLLM version;
+step 9 should take KV traffic from the trace. At batch 16 / context 4096 a step moves
+10.5 GB of KV against 5.2 GB of weights; at batch 1 / context 512 KV is 1.5% of the traffic.
+
+For batches whose prompts do not fit one engine step, `trace_decode.py` raises the
+scheduler's token budget (`--max-batched-tokens`, default batch x context) so all
+sequences prefill together and reach a full decode step.
 
 #### On a Slurm cluster (FASRC)
 
