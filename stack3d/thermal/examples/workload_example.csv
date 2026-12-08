@@ -1,0 +1,6 @@
+# Hand-written workload for "thermal_model.py run --workload" (illustration only; real runs use power_model.py's power_trace.csv).
+phase,seconds,compute_W,sram_W,dram_W_per_die
+idle,2,100,10,0.5
+prefill,1,400,30,1
+decode,6,300,30,2
+idle,3,100,10,0.5

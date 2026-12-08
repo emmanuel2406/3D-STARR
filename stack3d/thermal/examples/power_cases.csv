@@ -1,0 +1,5 @@
+# Hand-written cases for "thermal_model.py tables --power" (illustration only; real runs use power_model.py's power_steady.csv).
+case,compute_W,sram_W,dram_W_per_die
+idle,100,10,0.5
+decode,300,30,2
+prefill,400,30,1
