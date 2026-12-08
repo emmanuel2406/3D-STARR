@@ -11,6 +11,10 @@ PY=${STACK3D_PYTHON:-$BUILD/venv/bin/python}
 if [ ! -x "$PY" ]; then
   python3 -m venv "$BUILD/venv" && "$BUILD/venv/bin/pip" install -q pytest pytest-xdist
 fi
+# steps 2, 3 and 6 (thermal sweep, thermal model, controller) need numpy, scipy and pyyaml; without them their tests are skipped
+"$PY" -c 'import numpy, scipy, yaml' 2>/dev/null || "$PY" -m pip install -q numpy scipy pyyaml || echo "warning: numpy/scipy/pyyaml missing: thermal and controller tests will be skipped"
+# the MFIT re-run test needs SuperLU 7 (FASRC: export SUPERLU_LIB=<dir with libsuperlu.so.7>); skipped otherwise
+if [ -n "${SUPERLU_LIB:-}" ]; then export LD_LIBRARY_PATH="$SUPERLU_LIB:${LD_LIBRARY_PATH:-}"; fi
 module load gcc/12.2.0-fasrc01 >/dev/null 2>&1 || true
 
 if [ "$TIER" = 0 ] || [ "$TIER" = all ]; then

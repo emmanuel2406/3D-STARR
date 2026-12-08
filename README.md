@@ -382,3 +382,143 @@ python3 stack3d/power/power_model.py run --run-dir run_dir/ --out power_dir/    
   numbering as `placement.csv` and `refresh_per_layer.csv`.
 
 Tests: `python3 -m pytest stack3d/tests/py/test_power.py`.
+
+## Thermal sweep (workflow step 2)
+
+`stack3d/thermal/sweep.py` runs MFIT (`MFIT/`) on 392 DRAM-on-logic stack designs and saves,
+for each, MFIT's thermal network and its response to one watt of every heat source. Everything
+after this step uses those files instead of calling MFIT again.
+
+```bash
+# FASRC: numpy, scipy, pyyaml, matplotlib + SuperLU 7 (see MFIT/INSTALL_SuperLU.md)
+SUPERLU_LIB=$HOME/superlu/lib64 sbatch stack3d/scripts/thermal_sweep.sbatch
+# one design only, e.g. to check a change:
+python3 stack3d/thermal/sweep.py --only '^N04_kz10_h10000$' --out ../3D-STARR-build/thermal/sweep
+python3 stack3d/thermal/figures_sweep.py ../3D-STARR-build/thermal/sweep figs/
+```
+
+- **Designs.** Main grid: DRAM dies N ∈ {1, 2, 4, 6, 8, 12, 16} × bond-layer vertical
+  conductivity kz ∈ {1.5 … 100} W/m·K × heatsink coefficient h ∈ {2,500 … 80,000} W/m²·K
+  (336 points), plus one-at-a-time changes around the 4- and 8-high baselines (die, bond and
+  logic thickness, TIM, die size, floorplan), a mesh check (10 / 30 grid) and logic-on-top
+  stacks. Tags read `N08_kz10_h10000[_variant]`.
+- **Stack.** Logic die at the bottom (330 W design point: 300 W compute block, 30 W SRAM
+  strip), DRAM dies above it, heatsink on the lid. `dram_1` is the die next to the logic die,
+  the same numbering as `P_dram_L0_W`, `placement.csv` and `refresh_per_layer.csv` (layer 0).
+- **Output** (`--out`, default `../3D-STARR-build/thermal/sweep`): `index.csv`,
+  `layer_temps.csv` (temperature per layer for each heat source alone and all on) and
+  `net/<tag>.npz` (G, C, the response matrix R with G·R = B, node coordinates). Finished
+  designs are skipped, so a timed-out job just resubmits. The full `net/` folder is over 100 MB
+  and stays out of git; `stack3d/tests/data/nets/` holds 13 small (10×10 grid) designs for
+  tests and quick runs.
+
+## Thermal model (workflow step 3)
+
+`stack3d/thermal/thermal_model.py` turns one design file into a model that answers in
+microseconds, with numpy and scipy only (no MFIT, no SuperLU):
+
+- **Steady state:** T = ambient + R · watts, exactly MFIT's numbers (superposition).
+- **Over time:** a reduced model (rational Krylov projection, < 80 states instead of
+  thousands of nodes) stepped exactly for piecewise-constant power, so any time step works.
+  Against the full network it stays within 0.02 K on the 4-high stack (0.08 K on the
+  poorest-conducting design); `validate_against_mfit.py` checks it against MFIT's own
+  transient solver.
+- **Regions:** temperatures per die or per region (`hotcool` = over the compute block / over the
+  SRAM strip, or `tilesK`), the granularity a refresh controller could act on.
+
+```bash
+NET=../3D-STARR-build/thermal/sweep/net           # or stack3d/tests/data/nets
+python3 stack3d/thermal/thermal_model.py check  --net $NET/N08_kz10_h10000.npz
+python3 stack3d/thermal/thermal_model.py tables --net $NET --only '^N04_' --out temps/ --power power_dir/power_steady.csv
+python3 stack3d/thermal/thermal_model.py run    --net $NET/N04_kz10_h10000.npz --workload power_dir/power_trace.csv --out run/
+```
+
+It reads step 5's files directly (`power_steady.csv` for steady cases, `power_trace.csv` for a
+time series); the power file's die count must match the design's. Hand-written examples are in
+`stack3d/thermal/examples/`.
+
+## Refresh controller (workflow step 6)
+
+`stack3d/controller/controller.py` closes the loop between power, temperature and refresh. For
+every design × data placement × refresh controller it finds the temperatures and refresh rates
+that are consistent with each other (refresh heats the DRAM; hotter DRAM needs more refresh),
+then reports refresh power (Eq 5), bandwidth lost (Eq 2, Eq 4) and bit-error rates (Eq 6).
+
+| | Placement | Controller |
+|---|---|---|
+| A | `interleaved` (stock address mapping) | `stack_wide`: one rate for the whole stack, set by its hottest spot |
+| B | `interleaved` | `per_layer`: each die follows its own hottest spot |
+| C | `global_kv_hot` | `per_layer_relaxed`: per die; KV rows stay at the base rate (Eq 6 decides if that is safe) |
+| D | `local_kv_hot` | `per_layer_relaxed` |
+| E | `all_kv_hot` | `per_layer_relaxed` |
+| F | `weights_striped_kv_hot` | `per_layer_relaxed` |
+| G | `kv_hot_regions` | `per_region_relaxed`: per region of each die |
+
+All 6 × 5 combinations are solved; the other pairs are named `placement+controller`.
+
+**Inputs come straight from steps 4 and 5.** `--run-dir` takes a step 4a serving run
+(`traffic.csv`, `kv_idle.csv`, `meta.json`) and `from_run.py` reads it through
+`power_model.py`: logic power per phase, DRAM background and read/write/activate power per data
+class, stored bytes per class (`peak_class_bytes`), bytes per decode step, and a histogram of
+how long each byte sits between reads (rows reread after a user's think time come from
+`kv_idle.csv`). DRAM power then follows each placement; refresh power is the controller's own
+(Eq 5 with the power model's constants).
+
+```bash
+# steady state, every design and config; --stack3d also writes the step 9 inputs
+python3 stack3d/controller/controller.py steady --net $NET --run-dir RUN/ \
+    --power-params stack3d/power/logic_params_a100.json --phases decode,prefill,idle --out ctrl/ --stack3d \
+    [--gpgpusim-config gpgpusim.config]
+# closed loop over the whole run (0.1 s power bins, 5 ms thermal steps, controller every update period)
+python3 stack3d/controller/controller.py loop --net $NET/N12_kz3_h10000.npz --run-dir RUN/ \
+    --power-params stack3d/power/logic_params_a100.json --out loop/
+```
+
+| Output | What it holds |
+|---|---|
+| `refresh_per_layer.csv` | per die: hottest °C, refresh step k, tREFI (strong / relaxed / effective), busy fraction ρ, refresh W |
+| `refresh_energy.csv` | per config: total refresh W, ratio to config A, worst-die bandwidth left, time per token vs A |
+| `error_rates.csv`, `error_rate_range.csv` | Eq 6 bit-error rate per class, and the grid of rates step 7 should inject |
+| `placement.csv`, `refresh_per_region.csv` | GB of every class in every region, refresh step per region |
+| `stack3d/<design>/<phase>/` | `placement.csv` and `refresh_per_layer.csv` in the format of `stack3d_prep.py` and `power_model.py`, one id per config (A–G); `args.json` (class bytes, capacity, layers, channels) and `commands.txt` with the exact command lines |
+
+- **Agreement with steps 5 and 9 is tested.** For every config, `power_model.py run` fed the
+  exported files gives the controller's DRAM power per die (within 2 mW), and
+  `stack3d_prep.py` accepts them with the same tREFI in cycles and the same blended interval.
+- **Channels per die:** pass the same `--gpgpusim-config` as to `power_model.py`; channels per
+  die become `-gpgpu_n_mem` / dies of each design (otherwise 8).
+- **`refresh_keeps_up: false`** in `args.json` marks configs where some die would need
+  tREFI < tRFC (more than 100% of the time refreshing). The controller counts that die at 100%;
+  `power_model.py` does not cap Eq 5. Those design points are not physical and should not go
+  to the simulator.
+- Knobs (`--params`): sensor margin, hysteresis and update period of the loop, relaxed cap,
+  which classes are relaxed, `kv_fill_fraction` (fill the stack with parked KV, as a busy
+  server would). Rows nobody uses are refreshed at the strong rate unless the power model's
+  `stack.unused_rows` is `relaxed`, the same rule as `stack3d_prep.py`.
+- **First numbers (synthetic Gemma 2 2B run, A100-calibrated power, decode):** 4-high stacks
+  stay below 85 °C except with a poor bond layer (kz 1.5, h 2,500: 120 °C, configs A–D cannot
+  keep up, E–G can). The 12-high kz 3 stack reaches 104 °C: per-die control (B) halves refresh
+  power against A, and G cuts it to 41%. These come from `stack3d/tests/py/sample_run.py`, a
+  synthetic run; rerun on a real step 4a run before quoting them.
+
+## Running steps 3 → 6 on a new run
+
+The pieces connect through files, so each person runs their step and the rest reruns on the
+newest outputs:
+
+```bash
+git pull
+# step 2 once (or after changing the stack): sbatch stack3d/scripts/thermal_sweep.sbatch
+# steps 5 + 3 + 6 on any serving run, all designs:
+SIMCFG=<gpgpusim.config of step 9> LOOP=N04_kz10_h10000,N12_kz3_h10000 \
+    stack3d/scripts/thermal_controller.sh RUN/        # -> ../3D-STARR-build/controller/<run>/
+# step 9: copy the lines from steady/stack3d/<design>/<phase>/commands.txt
+stack3d/scripts/run_tests.sh 0                        # before pushing
+```
+
+Tests for these steps (numpy and scipy; `run_tests.sh` installs them):
+`test_thermal.py` (step 2 files against MFIT, reduced model against the exact network),
+`test_controller.py` (Eq 1–6, placements, solver, loop, and a comparison with a naive
+re-implementation) and `test_step6_integration.py` (controller against `power_model.py` and
+`stack3d_prep.py` on a synthetic run). `python3 stack3d/tests/mutation_controller.py` plants 57
+bugs in the controller one at a time and checks that a test catches every one.
