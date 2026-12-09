@@ -187,8 +187,9 @@ Saved results from the first run are in `stack3d/experiments/results/hbm_stacks_
 
 ## Running on Modal
 
-Steps 4 and 5 (workload, kernel traces, power model) and steps 2, 3 and 6 (thermal sweep,
-thermal model, refresh controller) also run on [Modal](https://modal.com), with
+Steps 4 and 5 (workload, kernel traces, power model), steps 2, 3 and 6 (thermal sweep,
+thermal model, refresh controller) and the patched simulator for step 9 also run on
+[Modal](https://modal.com), with
 all data on shared volumes so that each of us can work on a different step from the same files. Everything is in
 `stack3d/modal_app/starr.py`; nothing has to be installed or built by hand.
 
@@ -233,6 +234,7 @@ Browse with `modal volume ls starr-runs /steps45`, download with `modal volume g
 | `trace --name N --batch B --context C` | A100 | step 4b decode-step trace with NVBit, post-processing, `check_trace.py` | `starr-traces:/N/` |
 | `trace ... --dry` | A100 | ranges and byte counts only | `starr-runs:/dry/N/` |
 | `sweep [--name N] [--only REGEX]` | CPU (8 cores, 100 GB) | step 2 MFIT sweep; finished designs are skipped on a rerun | `starr-runs:/thermal/N/` (default `sweep`) |
+| `sim --trace T --name N [--args "..."]` | CPU | step 9: `run_trace.py run` on `starr-traces:/T/traces` with the patched simulator; finished kernels are saved every two minutes and a restarted run continues from them | `starr-runs:/sim/N/` |
 | `cpu --cmd "..."` | CPU | any command in the repo (`power_model.py`, `check_trace.py`, `thermal_controller.sh` ...) | whatever the command writes under `/data` |
 | `gpu --cmd "..." [--tracer]` | A100 | any command with the vLLM Python (`$PYTHON`) | same |
 
@@ -288,12 +290,34 @@ Steps 2, 3 and 6 were run on Modal the same day, on CPU containers only:
   G), but refresh cannot keep up for 98 to 159 of the 234 seconds in every configuration, so
   that design is not physical on this workload.
 
+The simulator build was checked on Modal on 2026-12-09 with one kernel (7668 of
+`trace_b1_c512`); no full step 9 run has been made there.
+
+- **Same result as FASRC.** With refresh off the kernel takes 269,616 cycles, the FASRC
+  number, in 12 minutes of one core, through `cpu` and through `sim`
+  (`starr-traces:/check_k7668` is that one kernel, `starr-runs:/sim/check_k7668` its output).
+- **Step 4 and step 6 files go straight in.** `stack3d_prep.py` took the trace's `ranges.csv`
+  and the step 6 `placement.csv` and `refresh_per_layer.csv` of a hot design
+  (`N04_kz1p5_h5000`, decode, configuration E); with its output the kernel takes 586,293
+  cycles and every die refreshes at its own rate.
+
+```bash
+# step 9: simulator inputs for one design and configuration, then the simulation
+S=/data/runs/controller/cal3_chat/steady/stack3d/N04_kz1p5_h5000/decode    # class bytes: its args.json
+modal run stack3d/modal_app/starr.py::cpu --cmd "python stack3d/tools/stack3d_prep.py   --gpgpusim-config /build/patched/accel-sim-framework/gpu-simulator/gpgpu-sim/configs/tested-cfgs/SM80_A100/gpgpusim.config   --ranges /data/traces/trace_b1_c512/ranges.csv --placement $S/placement.csv --placement-id E   --refresh $S/refresh_per_layer.csv --controller E   --class-bytes weights=5228683776,local_kv=3815112704,global_kv=3815112704   --layer-capacity 4000000000 --n-layers 4 --unused-rows strong --tRFC-ns 280 --out /data/runs/sim_inputs/NAME"
+modal run --detach stack3d/modal_app/starr.py::sim --trace trace_b1_c512 --name NAME --args "--config SM80_A100   --opt '-stack3d_n_layers 4' --opt '-stack3d_layer_map block' --opt '-stack3d_placement_file stack3d_placement.map'   --opt '-stack3d_refresh_mode 1' --opt '-stack3d_refresh_file stack3d_refresh.cfg' --opt '-stack3d_tRFC 423'   --file stack3d_refresh.cfg=/data/runs/sim_inputs/NAME/stack3d_refresh.cfg   --file stack3d_placement.map=/data/runs/sim_inputs/NAME/stack3d_placement.map --layer-simulation"
+```
+
+The `--opt` lines are the ones `stack3d_prep.py` writes to `stack3d.config`.
+
 How it is put together:
 
 - **Images.** The NVBit tracer and its post-processing tools are built inside the image
-  (`nvidia/cuda:12.4.1-devel`); the simulator is not part of it. The CPU image adds what
-  steps 2, 3 and 6 need: scipy, pyyaml, matplotlib, the vendored `MFIT/` and SuperLU 7.0.0
-  built as in `MFIT/INSTALL_SuperLU.md` (`SUPERLU_LIB=/usr/local/lib`). The GPU image adds the
+  (`nvidia/cuda:12.4.1-devel`). The CPU image adds what steps 2, 3 and 6 need (scipy, pyyaml,
+  matplotlib, the vendored `MFIT/` and SuperLU 7.0.0 built as in `MFIT/INSTALL_SuperLU.md`,
+  `SUPERLU_LIB=/usr/local/lib`) and the patched simulator, built by
+  `stack3d/scripts/build.sh patched` into `/build` (`STACK3D_BUILD`); it rebuilds, in about
+  two minutes, only when `accel-sim-framework/` or `stack3d/gpgpu-sim/` change. The GPU image adds the
   Python environment from `stack3d/modal_app/conda-linux-64.lock`: the exact conda packages
   (vLLM 0.32.0, PyTorch 2.13.0, CUDA 13.3) the FASRC traces were made with, so new traces
   stay comparable. The first build takes about 10 minutes; after that only changed layers
