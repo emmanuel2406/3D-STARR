@@ -1,5 +1,6 @@
-"""3D-STARR on Modal: workload, kernel traces and the power model (steps 4 and 5), and the
-thermal sweep, thermal model and refresh controller (steps 2, 3 and 6).
+"""3D-STARR on Modal: workload, kernel traces and the power model (steps 4 and 5), the
+thermal sweep, thermal model and refresh controller (steps 2, 3 and 6), and the patched
+Accel-Sim (steps 8 and 9).
 
   modal run --detach stack3d/modal_app/starr.py::<function> [--option value ...]
 
@@ -8,6 +9,7 @@ Functions (CPU unless marked):
   calibrate   [A100]            step 4a serving runs + step 5 fit      -> runs:/<name>/
   trace       [A100]            step 4b decode-step trace (or --dry)   -> traces:/<name>/
   sweep                         step 2 MFIT sweep of stack designs     -> runs:/thermal/<name>/
+  sim                           step 9 simulation of a traced step     -> runs:/sim/<name>/
   cpu / gpu                     any shell command in the repo, for everything else
 
 Volumes (Volumes v2, shared by the whole workspace):
@@ -17,7 +19,8 @@ Volumes (Volumes v2, shared by the whole workspace):
 
 Inside a function the repo is at /src/3D-STARR and the Python environment with vLLM at
 /opt/env (the exact packages the FASRC traces were made with, see conda-linux-64.lock).
-The CPU image also has scipy, pyyaml, matplotlib, MFIT and SuperLU 7 for steps 2, 3 and 6.
+The CPU image also has scipy, pyyaml, matplotlib, MFIT and SuperLU 7 for steps 2, 3 and 6,
+and the patched simulator (stack3d/scripts/build.sh patched) in /build.
 See README.md, "Running on Modal".
 """
 import hashlib
@@ -27,11 +30,13 @@ import shlex
 import subprocess
 import tarfile
 import tempfile
+import threading
 
 import modal
 
 REPO = "/src/3D-STARR"
 ENV = "/opt/env"
+BUILD = "/build"    # STACK3D_BUILD in the CPU image: the simulator build and its run folders
 TRACES = "/data/traces"
 RUNS = "/data/runs"
 HF = "/data/hf"
@@ -48,6 +53,7 @@ VOLUMES = {TRACES: traces_vol, RUNS: runs_vol, HF: hf_vol}
 # The image is built from tracked (and new, not ignored) files of the working tree, with
 # LF line endings whatever the checkout uses, so a Windows clone builds the same image.
 TRACER_SRC = ("accel-sim-framework/util/tracer_nvbit",)
+SIM_SRC = ("accel-sim-framework", "stack3d/gpgpu-sim", "stack3d/scripts/build.sh")
 LOCK = "stack3d/modal_app/conda-linux-64.lock"
 
 
@@ -96,14 +102,15 @@ if modal.is_local():
     TRACER_TAR = _pack("tracer", TRACER_SRC)
     LOCK_TAR = _pack("lock", (LOCK,))
     MFIT_TAR = _pack("mfit", ("MFIT",))
+    SIM_TAR = _pack("sim", SIM_SRC, exclude=TRACER_SRC)
     TOOLS_TAR = _pack("tools", ("stack3d", "README.md"), exclude=(LOCK,))
 else:  # inside a container the image already exists; the paths are not read
-    TRACER_TAR = LOCK_TAR = MFIT_TAR = TOOLS_TAR = __file__
+    TRACER_TAR = LOCK_TAR = MFIT_TAR = SIM_TAR = TOOLS_TAR = __file__
 
 # ------------------------------------------------------------------------- images
 # Layer order, slowest and most stable first: system packages, the conda environment (GPU
-# image only), the NVBit tracer build, the thermal layer (CPU image only), then the Python
-# tools and scripts (a few seconds when they change).
+# image only), the NVBit tracer build, the thermal layer and the simulator build (CPU image
+# only), then the Python tools and scripts (a few seconds when they change).
 base = (
     modal.Image.from_registry("nvidia/cuda:12.4.1-devel-ubuntu22.04", add_python="3.11")
     .apt_install("wget", "curl", "ca-certificates", "build-essential", "git", "zlib1g-dev",
@@ -162,12 +169,27 @@ def _with_thermal(img):
     )
 
 
+def _with_sim(img):
+    """Steps 8 and 9: Accel-Sim + GPGPU-Sim with the stack3d patch, built by build.sh patched."""
+    return (
+        img.add_local_file(SIM_TAR, "/src/sim.tar", copy=True)
+        .run_commands(
+            "apt-get update -q && apt-get install -y -q cmake xutils-dev bison flex libglu1-mesa-dev"
+            " libssl-dev libxml2-dev libboost-all-dev && rm -rf /var/lib/apt/lists/*",
+            f"mkdir -p {REPO} && tar -xf /src/sim.tar -C {REPO} && rm /src/sim.tar",
+            f"cd {REPO} && (JOBS=8 bash stack3d/scripts/build.sh patched {BUILD}"
+            f" > /tmp/build.log 2>&1 || (tail -80 /tmp/build.log; exit 1)) && tail -1 /tmp/build.log",
+        )
+        .env({"STACK3D_BUILD": BUILD})
+    )
+
+
 def _with_tools(img):
     return img.add_local_file(TOOLS_TAR, "/src/tools.tar", copy=True).run_commands(
         f"tar -xf /src/tools.tar -C {REPO} && rm /src/tools.tar")
 
 
-cpu_image = _with_tools(_with_thermal(_with_tracer(base)))
+cpu_image = _with_tools(_with_sim(_with_thermal(_with_tracer(base))))
 gpu_image = _with_tools(_with_tracer(_with_env(base)))
 
 
@@ -234,6 +256,47 @@ def sweep(name: str = "sweep", only: str = "", jobs: int = 8, args: str = ""):
             env={"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"})
     finally:
         _commit()
+
+
+@app.function(image=cpu_image, volumes=VOLUMES, cpu=2.0, memory=16384, timeout=24 * 3600,
+              retries=modal.Retries(max_retries=2, backoff_coefficient=1.0, initial_delay=5.0))
+def sim(trace: str, name: str, jobs: int = 16,
+        args: str = "--config SM80_A100 --opt '-stack3d_n_layers 4'"
+                    " --opt '-stack3d_refresh_mode 0' --layer-simulation"):
+    """Step 9: simulate traces:/<trace>/traces with run_trace.py; output in runs:/sim/<name>/.
+
+    `args` is passed to `run_trace.py run` as in the README ("Run a simulation"); files given
+    with --file must be volume paths (/data/runs/...). Finished kernels are copied to the
+    volume every two minutes, and a restarted container picks up from them.
+    """
+    name = _safe(name)
+    work = f"{BUILD}/runs"
+    local, dst = f"{work}/{name}", f"{RUNS}/sim/{name}"
+    os.makedirs(local, exist_ok=True)
+    if os.path.isdir(dst):
+        _sh(f"rsync -rt {dst}/ {local}/ && echo resumed from {dst}")
+    stop = threading.Event()
+
+    def save():
+        os.makedirs(dst, exist_ok=True)
+        subprocess.run(["rsync", "-rt", "--no-links", "--exclude", "checkpoint_files",
+                        f"{local}/", f"{dst}/"], check=False)
+        runs_vol.commit()
+
+    def saver():
+        while not stop.wait(120):
+            save()
+
+    t = threading.Thread(target=saver, daemon=True)
+    t.start()
+    try:
+        _sh(f"python stack3d/tools/run_trace.py run --trace-dir {TRACES}/{_safe(trace)}/traces"
+            f" --work {work} --name {name} -j {int(jobs)} {args}")
+    finally:
+        stop.set()
+        t.join()
+        save()
+    _sh(f"ls {dst} | head -5; ls {dst} | wc -l; grep -a gpu_tot_sim_cycle {dst}/aggregate.log | tail -1")
 
 
 @app.function(image=gpu_image, gpu=GPU, volumes=VOLUMES, cpu=8.0, memory=49152,
