@@ -1,0 +1,182 @@
+"""Step 7 (quality grid): bit-flip math, grid construction, bootstrap and lookup. numpy only (no torch, no model)."""
+import csv
+import math
+import os
+import sys
+import types
+
+import numpy as np
+import pytest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, '..', '..', 'quality'))
+import kv_faults as kf  # noqa: E402
+import quality_grid as qg  # noqa: E402
+
+
+# ------------------------------------------------------------------------------------------------ flips
+def test_rate_zero_changes_nothing():
+    a = np.arange(10000, dtype=np.uint16); b = a.copy()
+    assert kf.flip_u16(b, 0.0, 1, 2, 3, 0) == 0
+    assert np.array_equal(a, b)
+
+
+def test_flipping_twice_restores_and_flip_count_matches_bits_changed():
+    a = np.random.default_rng(0).integers(0, 1 << 16, 50000, dtype=np.uint16); b = a.copy()
+    k = kf.flip_u16(b, 1e-3, 7, 0, 5, 1)
+    assert k > 0
+    changed = int(np.unpackbits((a ^ b).view(np.uint8)).sum())
+    assert changed == k                                   # every planned flip lands on a distinct bit
+    kf.flip_u16(b, 1e-3, 7, 0, 5, 1)
+    assert np.array_equal(a, b)                           # same seed, same bits: XOR undoes it
+
+
+def test_sign_bit_and_several_bits_in_one_element():
+    pos = np.array([15, 0, 3, 16 + 15, 32 + 7], dtype=np.int64)
+    idx, masks = kf.element_masks(pos)
+    assert idx.tolist() == [0, 1, 2]
+    assert masks.tolist() == [0x8009, 0x8000, 0x0080]
+    a = np.zeros(3, dtype=np.uint16); a[idx] ^= masks
+    assert a.tolist() == [0x8009, 0x8000, 0x0080]
+
+
+def test_positions_are_distinct_and_dense_case_works():
+    rng = np.random.default_rng(1)
+    p = kf.distinct_positions(1000, 900, rng)
+    assert len(p) == 900 and len(np.unique(p)) == 900 and p.max() < 1000
+    p = kf.distinct_positions(10 ** 9, 20000, np.random.default_rng(2))
+    assert len(np.unique(p)) == 20000
+
+
+def test_flip_count_is_poisson():
+    n, p = 10 ** 9, 3e-6
+    ks = [kf.flip_count(n, p, np.random.default_rng(s)) for s in range(400)]
+    lam = n * p
+    assert abs(np.mean(ks) - lam) < 4 * math.sqrt(lam / len(ks))
+    assert abs(np.var(ks) / lam - 1) < 0.25
+    assert kf.flip_count(n, 0, np.random.default_rng(0)) == 0 and kf.flip_count(100, 1.0, np.random.default_rng(0)) == 100
+
+
+def test_larger_rate_flips_a_superset():
+    small = kf.plan_flips(10 ** 6, 1e-4, 3, 1, 2, 0)
+    big = kf.plan_flips(10 ** 6, 1e-3, 3, 1, 2, 0)
+    a = np.zeros(10 ** 6, dtype=np.uint16); b = a.copy()
+    a[small[0]] ^= small[1]; b[big[0]] ^= big[1]
+    assert big[2] > small[2]
+    assert np.all((a & ~b) == 0)                           # every bit set by the small rate is set by the big one
+
+
+def test_seed_and_item_change_the_pattern():
+    x = kf.plan_flips(10 ** 6, 1e-4, 1, 0, 0, 0)[0]
+    assert not np.array_equal(x, kf.plan_flips(10 ** 6, 1e-4, 2, 0, 0, 0)[0])
+    assert not np.array_equal(x, kf.plan_flips(10 ** 6, 1e-4, 1, 1, 0, 0)[0])
+    assert np.array_equal(x, kf.plan_flips(10 ** 6, 1e-4, 1, 0, 0, 0)[0])
+
+
+def test_bf16_nonfinite():
+    one, inf, nan = 0x3F80, 0x7F80, 0x7FC1
+    assert kf.bf16_nonfinite(np.array([one, inf, nan, 0xFF80, 0], dtype=np.uint16)) == 3
+
+
+def test_layer_classes():
+    cfg = types.SimpleNamespace(layer_types=['sliding_attention', 'full_attention'] * 3, num_hidden_layers=6)
+    assert kf.layer_classes(cfg) == ['local_kv', 'global_kv'] * 3
+    cfg = types.SimpleNamespace(num_hidden_layers=4)
+    assert kf.layer_classes(cfg) == ['local_kv', 'global_kv', 'local_kv', 'global_kv']
+
+
+# ------------------------------------------------------------------------------------------------ grid
+def _write(path, header, rows):
+    with open(path, 'w', newline='') as f:
+        w = csv.writer(f); w.writerow(header); w.writerows(rows)
+
+
+@pytest.fixture
+def step6(tmp_path):
+    key = ['tag', 'case', 'placement', 'controller', 'config']
+    err = []; energy = []
+    # (tag, controller, can_keep_up, p_local, p_global)
+    for tag, ctl, ok, pl, pg in [('S1', 'per_layer_relaxed', 1, 1e-9, 4e-8), ('S1', 'stack_wide', 1, 0, 0),
+                                 ('S2', 'per_layer_relaxed', 1, 2e-14, 3e-6), ('HOT', 'per_layer_relaxed', 0, 0.3, 0.5)]:
+        k = [tag, 'decode', 'interleaved', ctl, '']
+        for c, p in (('weights', 0), ('local_kv', pl), ('global_kv', pg)):
+            err.append(k + [c, 'relaxed', '%.4e' % p, '%.4e' % min(.5, 2 * p), '%.4e' % min(.5, 5 * p), '%.4e' % min(.5, 10 * p), '0'])
+        energy.append(k + ['1', '1', '1', '1', '70', '0', ok, '3', '1'])
+    _write(tmp_path / 'error_rates.csv', key + ['class', 'row_class', 'bit_error_rate', 'x2', 'x5', 'x10', 'flipped_bits_per_GB'], err)
+    _write(tmp_path / 'refresh_energy.csv', key + ['refresh_W_total', 'refresh_W_vs_A', 'bandwidth_left_min', 'time_per_token_vs_A',
+                                                   'hottest_dram_C', 'max_step', 'can_keep_up', 'iterations', 'converged'], energy)
+    return tmp_path
+
+
+def test_grid_drops_infeasible_rows_and_applies_floor(step6):
+    obs = qg.observed_rates([str(step6)])
+    assert max(obs['global_kv']) == pytest.approx(3e-5)     # x10 pessimism of the largest feasible rate; HOT is dropped
+    assert max(obs['local_kv']) == pytest.approx(1e-8)
+    g = qg.make_grid(obs, {'local_kv': 1e9, 'global_kv': 1e9}, n=6)
+    assert g['local_kv'][1] == pytest.approx(1e-9)           # floor: one expected flip per item (1e9 bits) beats 2e-14
+    assert g['global_kv'][1] == pytest.approx(4e-8)          # lowest observed rate is above the floor
+    for c in ('local_kv', 'global_kv'):
+        assert g[c][0] == 0 and len(g[c]) == 7
+        assert g[c][-1] == pytest.approx(max(obs[c]))
+        assert all(a < b for a, b in zip(g[c], g[c][1:]))
+
+
+def test_grid_round_trips_through_csv(step6, tmp_path):
+    g = qg.make_grid(qg.observed_rates([str(step6)]), {'local_kv': 1e9, 'global_kv': 1e9}, n=4)
+    qg.write_grid(tmp_path / 'grid.csv', g, {'source': 'x'})
+    assert qg.read_grid(tmp_path / 'grid.csv') == {c: pytest.approx(v) for c, v in g.items()}
+
+
+# ------------------------------------------------------------------------------------------------ noise and lookup
+def test_paired_bootstrap():
+    rng = np.random.default_rng(0)
+    base = rng.normal(2.0, 0.5, 200)
+    same = qg.paired_ci(base, base + rng.normal(0, 1e-3, 200))
+    assert same[0] < 0 < same[1]
+    worse = qg.paired_ci(base, base + 0.2 + rng.normal(0, 0.05, 200))
+    assert worse[0] > 0.15 and worse[1] < 0.25
+    assert qg.paired_ci(base, base) == (0.0, 0.0)
+
+
+def test_lookup_rounds_up():
+    grid = {'local_kv': [0, 1e-9, 1e-7, 1e-5], 'global_kv': [0, 1e-8, 1e-6]}
+    assert qg.lookup(grid, 0, 0) == (0, 0)
+    assert qg.lookup(grid, 5e-10, 1e-8) == (1e-9, 1e-8)
+    assert qg.lookup(grid, 2e-9, 1e-12) == (1e-7, 1e-8)
+    with pytest.raises(ValueError):
+        qg.lookup(grid, 1e-3, 0)                             # above the grid: not covered
+
+
+def _raw(out, metric, pl, pg, seed, vals):
+    raw = out / 'raw'; raw.mkdir(exist_ok=True)
+    name = '%s_%.3e_%.3e_s%d.npy' % (metric, pl, pg, seed)
+    np.save(raw / name, np.asarray(vals, dtype=float))
+    path = raw / 'cells_0.csv'; new = not path.exists()
+    with open(path, 'a', newline='') as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(['metric', 'p_local', 'p_global', 'seed', 'flipped_bits_local', 'flipped_bits_global', 'nonfinite_kv', 'per_item'])
+        w.writerow([metric, '%.3e' % pl, '%.3e' % pg, seed, 0, 0, 0, name])
+
+
+def test_summarize_nan_rules(tmp_path):
+    rng = np.random.default_rng(0)
+    base_nll = rng.normal(2.5, 0.3, 50); base_acc = (rng.random(50) < 0.5).astype(float)
+    for s in (0, 1):
+        _raw(tmp_path, 'nll', 0, 0, s, base_nll); _raw(tmp_path, 'mmlu', 0, 0, s, base_acc)
+    for s in range(3):
+        _raw(tmp_path, 'nll', 1e-9, 0, s, base_nll + rng.normal(0, 1e-4, 50))          # tiny noise: within noise
+        bad = base_nll + 0.3; bad[s] = np.nan                                            # one NaN item per seed
+        _raw(tmp_path, 'nll', 1e-3, 1e-3, s, bad)
+        nan_acc = base_acc.copy(); nan_acc[base_acc == 0] = np.nan                       # NaN only where already wrong
+        _raw(tmp_path, 'mmlu', 1e-3, 1e-3, s, nan_acc)
+    _, res = qg.summarize(str(tmp_path))
+    r = {(x['metric'], float(x['p_local'])): x for x in res}
+    assert r[('nll', 0.0)]['within_noise'] == 1 and float(r[('nll', 0.0)]['delta']) == 0
+    assert r[('nll', 1e-9)]['within_noise'] == 1
+    big = r[('nll', 1e-3)]
+    assert big['nan_items'] == 3 and big['within_noise'] == 0
+    assert float(big['delta']) == pytest.approx(0.3, abs=1e-9)                          # NaN seeds left out of the item mean
+    acc = r[('mmlu', 1e-3)]
+    assert acc['nan_items'] == int((base_acc == 0).sum()) and acc['within_noise'] == 0   # same accuracy, but NaN outputs
+    assert float(acc['delta']) == 0

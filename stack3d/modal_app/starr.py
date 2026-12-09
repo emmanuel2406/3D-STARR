@@ -8,6 +8,8 @@ Functions (CPU unless marked):
   calibrate   [A100]            step 4a serving runs + step 5 fit      -> runs:/<name>/
   trace       [A100]            step 4b decode-step trace (or --dry)   -> traces:/<name>/
   sweep                         step 2 MFIT sweep of stack designs     -> runs:/thermal/<name>/
+  quality_fetch                 step 7 datasets                        -> hf:/quality/
+  quality     [A100]            step 7 KV bit-flip quality grid        -> runs:/quality/<name>/
   cpu / gpu                     any shell command in the repo, for everything else
 
 Volumes (Volumes v2, shared by the whole workspace):
@@ -169,6 +171,8 @@ def _with_tools(img):
 
 cpu_image = _with_tools(_with_thermal(_with_tracer(base)))
 gpu_image = _with_tools(_with_tracer(_with_env(base)))
+# step 7 dataset download only: the locked GPU environment has no pyarrow and runs offline
+data_image = _with_tools(base.pip_install("huggingface_hub", "pyarrow").run_commands(f"mkdir -p {REPO}"))
 
 
 # ------------------------------------------------------------------------ helpers
@@ -283,6 +287,32 @@ def calibrate(name: str = "cal_modal", window: float = 2.0):
         _sh(f"{py} stack3d/power/power_model.py run --run-dir {c}/{w} --out {c}/power_{w}"
             f" --params {c}/logic_params_a100.json | tee {c}/power_{w}.txt | tail -25", env)
     runs_vol.commit()
+
+
+@app.function(image=data_image, volumes=VOLUMES, cpu=2.0, memory=8192, timeout=3600)
+def quality_fetch():
+    """Step 7: WikiText-103 test and MMLU test/dev -> hf:/quality/ (plain text and jsonl, with SHA-256s)."""
+    try:
+        _sh(f"python stack3d/quality/quality_grid.py fetch --out {HF}/quality",
+            env={"HF_HOME": "/tmp/hf-download"})
+    finally:
+        hf_vol.commit()
+
+
+@app.function(image=gpu_image, gpu=GPU, volumes=VOLUMES, cpu=8.0, memory=49152,
+              timeout=24 * 3600)
+def quality(name: str = "grid", args: str = ""):
+    """Step 7: KV bit-flip quality grid on the A100 -> runs:/quality/<name>/ (grid.csv must be there first).
+
+    args go to `quality_grid.py run`, e.g. "--task_id 1 --num_tasks 4" or "--smoke --limit 2". A rerun skips the
+    cells already in raw/cells_<task_id>.csv.
+    """
+    out = f"{RUNS}/quality/{_safe(name)}"
+    try:
+        _sh(f"$PYTHON -u stack3d/quality/quality_grid.py run --grid {out}/grid.csv --data {HF}/quality --out {out} {args}",
+            _gpu_env())
+    finally:
+        _commit()
 
 
 @app.function(image=gpu_image, gpu=GPU, volumes=VOLUMES, cpu=8.0, memory=49152,

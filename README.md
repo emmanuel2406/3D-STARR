@@ -223,6 +223,8 @@ What is there now:
 | `starr-runs:/thermal/validation` | step 3 checked against MFIT: `validation.json`, MFIT's transient runs, `figs/` |
 | `starr-runs:/controller/cal3_chat`, `/controller/cal3_prefill` | steps 5 + 3 + 6 on the two FASRC calibration serving runs, all designs: `power_interleaved/`, `run_summary/`, `step3_tables/`, `steady/`, and the closed loop in `loop/N04_kz10_h10000` and `loop/N12_kz3_h10000` |
 | `starr-runs:/thermal/modal_check` | step 2 for one design (`N04_kz10_h10000`), the first check on Modal |
+| `starr-hf:/quality` | step 7 datasets: `wikitext103_test.txt`, `mmlu_test.jsonl`, `mmlu_dev.jsonl`, `sources.json` (SHA-256s) |
+| `starr-runs:/quality/grid1` | step 7 on the error rates of `controller/cal3_chat` + `cal3_prefill`: `grid.csv`, `raw/`, `quality_grid.csv`, `meta.json` |
 
 Browse with `modal volume ls starr-runs /steps45`, download with `modal volume get`.
 
@@ -235,6 +237,8 @@ Browse with `modal volume ls starr-runs /steps45`, download with `modal volume g
 | `sweep [--name N] [--only REGEX]` | CPU (8 cores, 100 GB) | step 2 MFIT sweep; finished designs are skipped on a rerun | `starr-runs:/thermal/N/` (default `sweep`) |
 | `cpu --cmd "..."` | CPU | any command in the repo (`power_model.py`, `check_trace.py`, `thermal_controller.sh` ...) | whatever the command writes under `/data` |
 | `gpu --cmd "..." [--tracer]` | A100 | any command with the vLLM Python (`$PYTHON`) | same |
+| `quality_fetch` | CPU | step 7 datasets (WikiText-103 test, MMLU test/dev) | `starr-hf:/quality/` |
+| `quality --name N [--args "..."]` | A100 | step 7 bit-flip quality grid (`quality_grid.py run`) | `starr-runs:/quality/N/` |
 
 ```bash
 # step 5: power for a serving run that is already on the volume
@@ -644,3 +648,71 @@ Tests for these steps (numpy and scipy; `run_tests.sh` installs them):
 re-implementation) and `test_step6_integration.py` (controller against `power_model.py` and
 `stack3d_prep.py` on a synthetic run). `python3 stack3d/tests/mutation_controller.py` plants 57
 bugs in the controller one at a time and checks that a test catches every one.
+
+## Quality grid (workflow step 7)
+
+`stack3d/quality/` measures how much Gemma 2 2B's output changes when bits of its stored KV cache
+flip at the rates step 6 predicts (Eq 6). It needs nothing from steps 8 and 9: the rates come from
+step 6 (temperatures from step 3, refresh intervals from the controller, read gaps from the step 4a
+serving run), and step 10 joins the two.
+
+**Flip model.** Hugging Face transformers, bf16, eager attention (Gemma 2 has no SDPA path). The
+context is prefilled; then every stored bit of K and V flips independently with probability
+`p_local` on the 13 sliding-window layers and `p_global` on the 13 full-attention layers (the same
+split as `local_kv` / `global_kv` in `ranges.csv`); then the rest of the text is fed through the
+flipped cache. KV written after the flip is never flipped (rows that are read get rewritten).
+The number of flips is Poisson(bits × p); positions come from a seeded stream that does not
+depend on p, so a larger rate flips a superset of the bits a smaller one does. A flip that makes
+a NaN or inf is kept.
+
+| Metric | Data | Per item |
+|---|---|---|
+| `nll` | WikiText-103 test, 40 windows: 6,144 tokens prefilled (local layers keep the last 4,095), 512 scored | mean NLL per token (nats); `quality_grid.csv` also gives perplexity |
+| `mmlu`, `mmlu_nll` | MMLU test, 500 questions (fixed seed), 5-shot from dev; examples + question prefilled, then `Answer:` fed through the flipped cache | right letter most likely (0/1); −log P(right letter) |
+
+**Grid.** `quality_grid.py grid` reads step 6's `error_rates.csv` and `refresh_energy.csv`, keeps
+the configurations whose refresh keeps up (the rest are not physical), takes the ×1 to ×10
+pessimism rates, and puts 0 plus 6 log-spaced rates on each class axis, from the larger of the
+lowest rate and about one expected flip per item (below that, an item sees no flip at all) up to
+the highest rate. On both FASRC calibration runs:
+
+| Class | Grid |
+|---|---|
+| local KV | 0, 5.73e-10, 1.37e-8, 3.25e-7, 7.75e-6, 1.85e-4, 4.40e-3 |
+| global KV | 0, 3.82e-10, 1.75e-8, 8.02e-7, 3.68e-5, 1.68e-3, 7.72e-2 |
+
+**Pass rule.** For every cell, the per-item change against the no-flip run (averaged over 3
+flip seeds) gets a paired bootstrap 95% CI; `within_noise` = 1 if it contains 0 and no item
+produced NaN. Step 10 maps a configuration's `(p_local, p_global)` to a cell with
+`quality_grid.lookup`, which rounds each rate up to the next grid point.
+
+```bash
+modal run stack3d/modal_app/starr.py::quality_fetch                       # once: datasets -> starr-hf:/quality
+python3 stack3d/quality/quality_grid.py grid --step6 STEADY_CHAT/ STEADY_PREFILL/ --out q/
+modal volume put starr-runs q/grid.csv /quality/NAME/grid.csv
+modal run stack3d/modal_app/starr.py::gpu --cmd "\$PYTHON stack3d/quality/quality_grid.py check --data /data/hf/quality"
+# shards I = 0 ... 3, each its own container; a rerun skips finished cells
+modal run --detach stack3d/modal_app/starr.py::quality --name NAME --args "--task_id I --num_tasks 4"
+modal run stack3d/modal_app/starr.py::cpu --cmd "python stack3d/quality/quality_grid.py summarize --out /data/runs/quality/NAME"
+```
+
+| Output | What it holds |
+|---|---|
+| `grid.csv`, `grid_meta.json` | the rates and the step 6 files they came from |
+| `raw/cells_<task>.csv`, `raw/*.npy` | one row per cell × seed × metric (flipped bits, non-finite KV values, NaN items, seconds), per-item values |
+| `quality_grid.csv` | **to step 10**: per cell and metric, baseline, mean, delta, CI, `within_noise`, seed spread, perplexity |
+| `meta.json` | model revision, library versions, GPU, dataset SHA-256s, eval sizes |
+
+`check` verifies, on the GPU: the cached path gives the same NLL as one forward pass, the no-flip
+score repeats exactly, the bits that differ after flipping equal the reported count (sparse and
+dense rates), and a larger rate flips a superset. `test_quality.py` covers the flip math, the grid,
+the bootstrap and the lookup without a GPU.
+
+What it does not model:
+- Flips land once, evenly over the stored KV. Eq 6 is an average per bit read, and the bits really
+  at risk are those of KV that sat idle between turns.
+- The model is the instruction-tuned `gemma-2-2b-it`, scored without the chat template, so only
+  relative changes are meaningful.
+- KV is bf16 only (no INT8 / INT4).
+- The grid should be rebuilt once step 6 is rerun with `--gpgpusim-config`: the channel count
+  changes power and temperatures slightly.
