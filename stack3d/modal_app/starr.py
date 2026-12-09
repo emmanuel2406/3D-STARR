@@ -210,7 +210,7 @@ def tests(tier: str = "0", args: str = ""):
     _sh(f"bash stack3d/scripts/run_tests.sh {shlex.quote(tier)} {args}")
 
 
-@app.function(image=cpu_image, volumes=VOLUMES, cpu=4.0, memory=16384, timeout=6 * 3600)
+@app.function(image=cpu_image, volumes=VOLUMES, cpu=4.0, memory=16384, timeout=24 * 3600)
 def cpu(cmd: str):
     """Any shell command in the repo on a CPU container (power model, trace check ...)."""
     try:
