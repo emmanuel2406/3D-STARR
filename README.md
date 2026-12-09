@@ -219,7 +219,10 @@ What is there now:
 | `starr-runs:/dry/b1_c512` | the batch 1 dry run repeated on Modal: same ranges and byte counts as on FASRC |
 | `starr-traces:/trace_b1_c512_modal` | the batch 1 trace repeated on Modal (A100-SXM4-80GB) |
 | `starr-runs:/cal_modal` | the calibration repeated on Modal (A100 80GB PCIe): runs, fit, power |
-| `starr-runs:/thermal/modal_check` | step 2 for one design (`N04_kz10_h10000`), made on Modal as a check; the full 392-design sweep has not been run on Modal |
+| `starr-runs:/thermal/sweep` | step 2, all 392 designs, made on Modal: `net/` (the design files, 200 MB), `index.csv`, `layer_temps.csv`, `figs/` |
+| `starr-runs:/thermal/validation` | step 3 checked against MFIT: `validation.json`, MFIT's transient runs, `figs/` |
+| `starr-runs:/controller/cal3_chat`, `/controller/cal3_prefill` | steps 5 + 3 + 6 on the two FASRC calibration serving runs, all designs: `power_interleaved/`, `run_summary/`, `step3_tables/`, `steady/`, and the closed loop in `loop/N04_kz10_h10000` and `loop/N12_kz3_h10000` |
+| `starr-runs:/thermal/modal_check` | step 2 for one design (`N04_kz10_h10000`), the first check on Modal |
 
 Browse with `modal volume ls starr-runs /steps45`, download with `modal volume get`.
 
@@ -247,6 +250,16 @@ modal run stack3d/modal_app/starr.py::cpu --cmd "NET=/data/runs/thermal/sweep/ne
 Without `NET`, `thermal_controller.sh` falls back to the 13 small designs in
 `stack3d/tests/data/nets`.
 
+Both steps split across containers, each started with its own `modal run --detach`:
+
+```bash
+# step 2 in 8 shards (I = 0 ... 7), then one plain `sweep` call to rebuild index.csv from all of them
+modal run --detach stack3d/modal_app/starr.py::sweep --args=" --task_id I --num_tasks 8"
+# closed loop: one container per placement, each with its own --out (30 cases on a 12-high
+# stack and a 234 s run take about 6.5 hours in one container); join the loop_summary.csv files after
+modal run --detach stack3d/modal_app/starr.py::cpu --cmd "python -u stack3d/controller/controller.py loop   --net /data/runs/thermal/sweep/net/N12_kz3_h10000.npz --run-dir /data/runs/steps45/cal3/chat   --power-params stack3d/power/logic_params_a100.json --placement interleaved --out /data/runs/controller/NAME/interleaved"
+```
+
 Both steps were repeated on Modal to check them against FASRC (2026-12-08):
 
 - **Trace, batch 1 / context 512.** Same 1,478 kernels; the weight and KV classes read,
@@ -258,11 +271,22 @@ Both steps were repeated on Modal to check them against FASRC (2026-12-08):
   against 106 W, and the peak while executing is 277 W against 345 W.
   `stack3d/power/logic_params_a100.json` is still the FASRC (SXM4) fit.
 
-Steps 2, 3 and 6 were checked on Modal the same day: the MFIT re-run test passes there
-(99 Python tests, none skipped), `sweep` made one design in 8 seconds, and
-`thermal_controller.sh` solved it on the FASRC calibration run
-(`starr-runs:/steps45/cal3/chat`; 60 cases, all converged). The closed-loop mode
-(`controller.py loop`) has not been run on Modal.
+Steps 2, 3 and 6 were run on Modal the same day, on CPU containers only:
+
+- **Step 2.** All 392 designs, no failures, in 8 shards of about 75 seconds each. The MFIT
+  re-run test passes on Modal (99 Python tests, none skipped).
+- **Step 3.** `validate_against_mfit.py`: steady state within 0.0003 K of MFIT's solver; the
+  reduced model within 0.05 K of the exact network over 9 stacks.
+- **Step 6, steady state.** `thermal_controller.sh` on both FASRC calibration runs
+  (`starr-runs:/steps45/cal3/chat` and `/prefill`): 44,400 cases solved per run, all
+  converged, in 13 and 9 minutes. 14,400 more per run are skipped because the data does not
+  fit in the 1- and 2-die stacks (12.86 GB against 4 and 8 GB on the chat run).
+- **Step 6, closed loop.** `N04_kz10_h10000` and `N12_kz3_h10000` on both runs, 30 cases each.
+  On the chat run the 4-high stack peaks at 72.8 C and every configuration needs about the
+  same refresh power (0.64 to 0.76 W). The 12-high stack falls from 22.3 W with stock refresh
+  (A) to 10.1 W with per-die control (B) and 7.4 to 8.5 W with the KV-aware placements (C to
+  G), but refresh cannot keep up for 98 to 159 of the 234 seconds in every configuration, so
+  that design is not physical on this workload.
 
 How it is put together:
 
