@@ -234,7 +234,8 @@ Browse with `modal volume ls starr-runs /steps45`, download with `modal volume g
 | `trace --name N --batch B --context C` | A100 | step 4b decode-step trace with NVBit, post-processing, `check_trace.py` | `starr-traces:/N/` |
 | `trace ... --dry` | A100 | ranges and byte counts only | `starr-runs:/dry/N/` |
 | `sweep [--name N] [--only REGEX]` | CPU (8 cores, 100 GB) | step 2 MFIT sweep; finished designs are skipped on a rerun | `starr-runs:/thermal/N/` (default `sweep`) |
-| `sim --trace T --name N [--args "..."]` | CPU | step 9: `run_trace.py run` on `starr-traces:/T/traces` with the patched simulator; finished kernels are saved every two minutes and a restarted run continues from them | `starr-runs:/sim/N/` |
+| `sim --trace T --name N [--args "..."]` | CPU | step 9: `run_trace.py run` on `starr-traces:/T/traces` with the patched simulator; output is saved every two minutes; a restarted run keeps its finished segments and starts the others again from their first kernel | `starr-runs:/sim/N/` |
+| `sim_np` (same options) | CPU, not preempted | `sim` on a container Modal does not preempt, billed at 3x. Modal preempts ordinary containers often (about one in ten per hour on 2026-12-09) and a segment can take hours | `starr-runs:/sim/N/` |
 | `cpu --cmd "..."` | CPU | any command in the repo (`power_model.py`, `check_trace.py`, `thermal_controller.sh` ...) | whatever the command writes under `/data` |
 | `gpu --cmd "..." [--tracer]` | A100 | any command with the vLLM Python (`$PYTHON`) | same |
 

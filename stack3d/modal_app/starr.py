@@ -258,11 +258,14 @@ def sweep(name: str = "sweep", only: str = "", jobs: int = 8, args: str = ""):
         _commit()
 
 
-@app.function(image=cpu_image, volumes=VOLUMES, cpu=2.0, memory=16384, timeout=24 * 3600,
-              retries=modal.Retries(max_retries=2, backoff_coefficient=1.0, initial_delay=5.0))
-def sim(trace: str, name: str, jobs: int = 16,
-        args: str = "--config SM80_A100 --opt '-stack3d_n_layers 4'"
-                    " --opt '-stack3d_refresh_mode 0' --layer-simulation"):
+SIM_ARGS = ("--config SM80_A100 --opt '-stack3d_n_layers 4'"
+            " --opt '-stack3d_refresh_mode 0' --layer-simulation")
+SIM_OPTS = dict(image=cpu_image, volumes=VOLUMES, cpu=2.0, memory=16384, timeout=24 * 3600,
+                retries=modal.Retries(max_retries=2, backoff_coefficient=1.0, initial_delay=5.0))
+
+
+@app.function(**SIM_OPTS)
+def sim(trace: str, name: str, jobs: int = 16, args: str = SIM_ARGS):
     """Step 9: simulate traces:/<trace>/traces with run_trace.py; output in runs:/sim/<name>/.
 
     `args` is passed to `run_trace.py run` as in the README ("Run a simulation"); files given
@@ -297,6 +300,16 @@ def sim(trace: str, name: str, jobs: int = 16,
         t.join()
         save()
     _sh(f"ls {dst} | head -5; ls {dst} | wc -l; grep -a gpu_tot_sim_cycle {dst}/aggregate.log | tail -1")
+
+
+@app.function(nonpreemptible=True, **SIM_OPTS)
+def sim_np(trace: str, name: str, jobs: int = 16, args: str = SIM_ARGS):
+    """`sim` on a container that Modal does not preempt, at a higher price.
+
+    A preempted `sim` starts its unfinished segments again from their first kernel, so use
+    this for runs whose segments take hours.
+    """
+    sim.local(trace, name, jobs, args)
 
 
 @app.function(image=gpu_image, gpu=GPU, volumes=VOLUMES, cpu=8.0, memory=49152,
