@@ -49,12 +49,29 @@ def test_positions_are_distinct_and_dense_case_works():
 
 
 def test_flip_count_is_poisson():
-    n, p = 10 ** 9, 3e-6
-    ks = [kf.flip_count(n, p, np.random.default_rng(s)) for s in range(400)]
-    lam = n * p
-    assert abs(np.mean(ks) - lam) < 4 * math.sqrt(lam / len(ks))
-    assert abs(np.var(ks) / lam - 1) < 0.25
-    assert kf.flip_count(n, 0, np.random.default_rng(0)) == 0 and kf.flip_count(100, 1.0, np.random.default_rng(0)) == 100
+    for n, p in ((10 ** 9, 3e-6), (10 ** 9, 2e-8), (10 ** 9, 3e-10)):      # normal approximation, exact, exact
+        lam = n * p
+        ks = np.array([kf.flip_count(n, p, u) for u in np.random.default_rng(1).random(4000)])
+        assert abs(ks.mean() - lam) < 5 * math.sqrt(lam / len(ks)) + 1e-3
+        assert abs(ks.var() / lam - 1) < 0.15
+        if lam < 1:
+            assert abs(np.mean(ks == 0) - math.exp(-lam)) < 0.03
+    assert kf.flip_count(10 ** 9, 0, 0.9) == 0 and kf.flip_count(100, 1.0, 0.3) == 100
+
+
+def test_flip_count_never_decreases_with_rate():
+    rates = np.logspace(-12, -5, 60)
+    for u in np.random.default_rng(2).random(300):
+        ks = [kf.flip_count(10 ** 9, p, u) for p in rates]
+        assert all(a <= b for a, b in zip(ks, ks[1:]))
+
+
+def test_low_rates_are_nested_too():
+    # about 0.02 and 0.06 flips per tensor: with independent counts most seeds would not nest
+    for seed in range(200):
+        small = kf.plan_flips(10 ** 6, 1.2e-9, seed, 0, 0, 0)
+        big = kf.plan_flips(10 ** 6, 3.6e-9, seed, 0, 0, 0)
+        assert big[2] >= small[2] and set(small[0].tolist()) <= set(big[0].tolist())
 
 
 def test_larger_rate_flips_a_superset():

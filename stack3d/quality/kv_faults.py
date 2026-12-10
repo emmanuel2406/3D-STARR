@@ -3,17 +3,20 @@
 Every stored bit of a layer's K and V flips independently with probability p, p_local for sliding-window
 (local) layers and p_global for full-attention (global) layers. Instead of one Bernoulli draw per bit:
 
-    K ~ Poisson(n_bits * p)                 how many bits flip (n_bits is in the billions)
+    K = Poisson inverse CDF at a seeded uniform u, with mean n_bits * p     how many bits flip
     the first K distinct positions of a seeded stream of bit positions
 
-The stream does not depend on p, so for the same (seed, item, layer, tensor) a larger rate flips a superset of
-the bits a smaller rate flips (common random numbers: neighbouring grid cells differ only by the extra flips).
+Neither u nor the stream depends on p, and the inverse CDF never decreases as the mean grows, so for the same
+(seed, item, layer, tensor) a larger rate flips a superset of the bits a smaller rate flips (common random
+numbers: neighbouring grid cells differ only by the extra flips). This matters most at low rates, where a tensor
+sees about 0.01 flips and independent draws would make neighbouring cells unrelated.
 The flip is an XOR on the 16-bit pattern; a NaN or inf it creates is kept, as real hardware would.
 
 The math works on numpy uint16 arrays and needs no torch (tests run without it). flip_cache() applies it to a
 transformers cache on the GPU.
 """
-import struct
+import math
+from statistics import NormalDist
 
 import numpy as np
 
@@ -30,22 +33,33 @@ def layer_classes(config):
     return ['local_kv' if i % 2 == 0 else 'global_kv' for i in range(config.num_hidden_layers)]
 
 
-def _rate_key(p):
-    return struct.unpack('<Q', struct.pack('<d', float(p)))[0] & 0xFFFFFFFF
-
-
-def rngs(seed, item, layer, tensor, p):
-    """(count rng, position rng) for one tensor. Positions do not depend on p (nested flip sets)."""
+def rngs(seed, item, layer, tensor):
+    """(count rng, position rng) for one tensor. Neither depends on p (nested flip sets)."""
     base = [int(seed), int(item), int(layer), int(tensor)]
-    return np.random.default_rng(base + [_rate_key(p), 1]), np.random.default_rng(base + [0])
+    return np.random.default_rng(base + [1]), np.random.default_rng(base + [0])
 
 
-def flip_count(n_bits, p, rng):
+EXACT_MEAN = 50.0          # up to this mean the Poisson inverse CDF is summed exactly; above, the normal approximation
+
+
+def flip_count(n_bits, p, u):
+    """Bits that flip out of n_bits at rate p: the Poisson(n_bits * p) inverse CDF at u (uniform in [0, 1)).
+    Non-decreasing in p for a fixed u."""
     if p <= 0 or n_bits <= 0:
         return 0
     if p >= 1:
         return int(n_bits)
-    return int(min(rng.poisson(n_bits * p), n_bits))
+    lam = n_bits * p
+    if lam <= EXACT_MEAN:
+        k, term = 0, math.exp(-lam)
+        cdf = term
+        while cdf <= u and k < n_bits:
+            k += 1
+            term *= lam / k
+            cdf += term
+        return k
+    z = NormalDist().inv_cdf(min(max(u, 1e-15), 1 - 1e-15))
+    return int(min(n_bits, max(0, math.floor(lam + math.sqrt(lam) * z + 0.5))))
 
 
 def distinct_positions(n_bits, k, rng):
@@ -81,8 +95,8 @@ def element_masks(positions):
 
 def plan_flips(n_elems, p, seed, item, layer, tensor):
     """Which elements of one tensor flip and with which mask; also the number of bits flipped."""
-    rc, rp = rngs(seed, item, layer, tensor, p)
-    k = flip_count(n_elems * BITS, p, rc)
+    rc, rp = rngs(seed, item, layer, tensor)
+    k = flip_count(n_elems * BITS, p, rc.random())
     idx, masks = element_masks(distinct_positions(n_elems * BITS, k, rp))
     return idx, masks, k
 
