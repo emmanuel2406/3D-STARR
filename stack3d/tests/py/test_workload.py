@@ -251,9 +251,44 @@ def test_lead_in_plan_staggered_prefill_keeps_early_sequences_alive():
 def _gemma_groups():
     # Gemma 2 2B in bf16 on vLLM: 13 local + 13 global layers, 16-token blocks,
     # 53,248 B of KV per token in each group (from step.json of the A100 traces).
+    import engine_tap as et
     kw = dict(n_layers=13, block_tokens=16, block_bytes=851968)
-    return (GroupInfo(gid=0, cls="local_kv", window=4096, **kw),
-            GroupInfo(gid=1, cls="global_kv", window=0, **kw))
+    return (GroupInfo(gid=0, cls="local_kv", window=4096, reads=et.kv_reads(4096, 8, 4), **kw),
+            GroupInfo(gid=1, cls="global_kv", window=0, reads=et.kv_reads(0, 8, 4), **kw))
+
+
+def test_kv_reads_rule():
+    import engine_tap as et
+    assert et.kv_reads(4096, 8, 4) == 2      # Gemma 2 2B sliding-window layers
+    assert et.kv_reads(512, 4, 1) == 4       # Gemma 3 270M sliding-window layers
+    assert et.kv_reads(0, 8, 4) == 1         # global layers: heads folded, KV read once
+    assert et.kv_reads(512, 8, 8) == 1       # no grouped-query sharing
+    assert et.kv_reads(512, 8, 0) == 1       # spec without a head count
+
+
+def test_kv_reads_per_class_rejects_mixed_counts():
+    import engine_tap as et
+    kw = dict(n_layers=3, block_tokens=16, block_bytes=49152)
+    g = [GroupInfo(gid=0, cls="local_kv", window=512, reads=4, **kw),
+         GroupInfo(gid=1, cls="global_kv", reads=1, **kw)]
+    assert et.kv_reads_per_class(g) == {"local_kv": 4, "global_kv": 1}
+    with pytest.raises(RuntimeError):
+        et.kv_reads_per_class(g + [GroupInfo(gid=2, cls="local_kv", window=512, reads=2, **kw)])
+
+
+def test_kv_step_bytes_match_the_gemma3_trace():
+    # Gemma 3 270M, batch 1, context 2048 (starr-traces:/trace_gemma3_270m_b1_c2048, check.json):
+    # 5 sliding-window groups (window 512) + 1 global group, 3 layers each, 3,072 B of KV
+    # per token per group. Traced step: 2,051 tokens computed + 1 new = 129 blocks; each
+    # local group holds 33 live blocks, the other 96 are null.
+    import engine_tap as et
+    kw = dict(n_layers=3, block_tokens=16, block_bytes=49152)
+    local = GroupInfo(gid=0, cls="local_kv", window=512, reads=et.kv_reads(512, 4, 1), **kw)
+    glob = GroupInfo(gid=5, cls="global_kv", reads=et.kv_reads(0, 4, 1), **kw)
+    r_local, w_local = et.kv_step_bytes(local, 2051, 1, 129, 33)
+    r_glob, w_glob = et.kv_step_bytes(glob, 2051, 1, 129, 129)
+    assert (5 * r_local, 5 * w_local) == (31_703_040, 15_360)
+    assert (r_glob, w_glob) == (6_303_744, 3_072)
 
 
 @pytest.mark.parametrize("batch,n_computed,blocks,local_read,global_read,written", [

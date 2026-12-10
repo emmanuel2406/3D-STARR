@@ -154,7 +154,7 @@ def main(argv=None):
     os.makedirs(a.out, exist_ok=True)
 
     engine = build_engine(a)
-    from engine_tap import KV_READS_PER_STEP, TRAFFIC_FIELDS, EngineTap, model_dims
+    from engine_tap import TRAFFIC_FIELDS, EngineTap, kv_reads_per_class, model_dims
     _, wbytes = weights_info(engine)
     tap = EngineTap(engine, weights_bytes=wbytes, time_scale=a.time_scale)
     gpu_idle_w = tap.gpu.idle_watts(2.0)   # model loaded, nothing running
@@ -181,7 +181,7 @@ def main(argv=None):
         "gpu_idle_w": None if gpu_idle_w is None else round(gpu_idle_w, 2),
         "kv_pool_blocks": tap.pool.num_gpu_blocks,
         "kv_groups": [vars(g) | {"token_bytes": g.token_bytes} for g in tap.groups],
-        "kv_reads_per_step": KV_READS_PER_STEP,
+        "kv_reads_per_step": kv_reads_per_class(tap.groups),
         "workload": sess.summarize(sessions),
         "run": stats,
         "summary": summarize(tap.rows, idle_rows),

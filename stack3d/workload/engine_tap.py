@@ -44,12 +44,23 @@ TRAFFIC_FIELDS = (
 )
 
 
-# How many times one step reads the KV it attends to, per class. Measured with
-# check_trace.py on two A100 decode-step traces (vLLM 0.32, FlashAttention; batch 1
-# / context 512 and batch 16 / context 4096): the sliding-window layers read their
-# KV exactly twice, the global layers once. Prefill steps were not traced and are
-# assumed to behave the same.
-KV_READS_PER_STEP = {"local_kv": 2, "global_kv": 1}
+def kv_reads(window, q_heads, kv_heads):
+    """How many times one step reads the KV it attends to, in a layer group.
+
+    Measured with check_trace.py on A100 decode-step traces (vLLM 0.32, FlashAttention 2):
+      Gemma 2 2B   (8 query / 4 KV heads; batch 1 / context 512, batch 16 / context 4096):
+                   sliding-window layers 2x, global layers 1x
+      Gemma 3 270M (4 query / 1 KV head; batch 1 / context 2048):
+                   sliding-window layers 4x, global layers 1x
+    For a one-token query FlashAttention 2 folds the query heads that share a KV head
+    into the query length (seqlenq_ngroups_swapped), but only when there is no sliding
+    window. A global layer therefore reads each KV head once (Gemma 3 grid (1, 33, 1):
+    one KV head, 33 splits), while a sliding-window layer runs one block per query head
+    (grid (1, 1, 4)) and each block re-reads its KV head: query heads / KV heads times.
+    Prefill steps were not traced and are assumed to follow the same rule."""
+    if not window or not kv_heads:
+        return 1
+    return max(1, q_heads // kv_heads)
 
 
 def kv_step_bytes(group, n_computed, n_sched, n_blocks, live_blocks):
@@ -68,8 +79,7 @@ def kv_step_bytes(group, n_computed, n_sched, n_blocks, live_blocks):
     tokens = n_computed + n_sched
     dropped = max(0, n_blocks - live_blocks) * group.block_tokens
     attended = max(0, min(tokens - dropped, live_blocks * group.block_tokens))
-    reads = KV_READS_PER_STEP.get(group.cls, 1)
-    return attended * group.token_bytes * reads, n_sched * group.token_bytes
+    return attended * group.token_bytes * group.reads, n_sched * group.token_bytes
 
 
 def _cuda_sync():
@@ -133,7 +143,12 @@ def find_engine_core(engine):
     return core
 
 
-def group_infos(kv_cache_config):
+def num_query_heads(vllm_config):
+    """Attention (query) heads per GPU, the same per-rank count as a KV spec's num_kv_heads."""
+    return vllm_config.model_config.get_num_attention_heads(vllm_config.parallel_config)
+
+
+def group_infos(kv_cache_config, q_heads):
     """One GroupInfo per KV cache group. Sliding-window groups are local_kv."""
     out = []
     for gid, g in enumerate(kv_cache_config.kv_cache_groups):
@@ -146,7 +161,17 @@ def group_infos(kv_cache_config):
             block_tokens=spec.block_size,
             block_bytes=spec.page_size_bytes * len(g.layer_names),
             window=window,
+            reads=kv_reads(window, q_heads, getattr(spec, "num_kv_heads", 0)),
         ))
+    return out
+
+
+def kv_reads_per_class(groups):
+    """{class: reads} for meta.json / step.json; one value per class or an error."""
+    out = {}
+    for g in groups:
+        if out.setdefault(g.cls, g.reads) != g.reads:
+            raise RuntimeError(f"{g.cls} groups read their KV a different number of times")
     return out
 
 
@@ -190,7 +215,8 @@ class EngineTap:
         self.sched = core.scheduler
         self.kvm = self.sched.kv_cache_manager
         self.pool = self.kvm.block_pool
-        self.groups = group_infos(self.sched.kv_cache_config)
+        self.groups = group_infos(self.sched.kv_cache_config,
+                                  num_query_heads(self.sched.vllm_config))
         self.tracker = BlockTracker(self.groups, self.pool.null_block.block_id)
         self.weights_bytes = weights_bytes
         self.time_scale = time_scale

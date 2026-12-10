@@ -33,6 +33,7 @@ class GroupInfo:
     block_tokens: int   # tokens per block
     block_bytes: int    # bytes of one block summed over the group's layers
     window: int = 0     # sliding window in tokens, 0 = full attention
+    reads: int = 1      # times one step reads the KV it attends to (engine_tap.kv_reads)
 
     @property
     def token_bytes(self):

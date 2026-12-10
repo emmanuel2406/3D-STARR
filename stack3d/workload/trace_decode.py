@@ -133,7 +133,7 @@ def main(argv=None):
 
     tracer = DryTracer() if a.dry_run else NvbitTracer()
     engine = build_engine(a)
-    from engine_tap import KV_READS_PER_STEP, EngineTap
+    from engine_tap import EngineTap, kv_reads_per_class
     weight_rows, wbytes = weights_info(engine)
     tap = EngineTap(engine, weights_bytes=wbytes)
     tok = engine.get_tokenizer()
@@ -187,7 +187,7 @@ def main(argv=None):
         "ranges": len(rows),
         "range_bytes": kv_ranges.class_bytes(rows),
         "kv_groups": [vars(g) | {"token_bytes": g.token_bytes} for g in tap.groups],
-        "kv_reads_per_step": KV_READS_PER_STEP,
+        "kv_reads_per_step": kv_reads_per_class(tap.groups),
         "traces_folder": os.environ.get("TRACES_FOLDER", "./traces"),
     }
     with open(os.path.join(a.out, "step.json"), "w") as f:

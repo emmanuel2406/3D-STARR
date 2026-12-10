@@ -220,6 +220,7 @@ What is there now:
 | `starr-runs:/dry/b1_c512` | the batch 1 dry run repeated on Modal: same ranges and byte counts as on FASRC |
 | `starr-traces:/trace_b1_c512_modal` | the batch 1 trace repeated on Modal (A100-SXM4-80GB) |
 | `starr-runs:/cal_modal` | the calibration repeated on Modal (A100 80GB PCIe): runs, fit, power |
+| `starr-traces:/trace_gemma3_270m_b1_c2048` | Gemma 3 270M decode step, batch 1, context 2048, made on Modal (A100) |
 | `starr-runs:/thermal/sweep` | step 2, all 392 designs, made on Modal: `net/` (the design files, 200 MB), `index.csv`, `layer_temps.csv`, `figs/` |
 | `starr-runs:/thermal/validation` | step 3 checked against MFIT: `validation.json`, MFIT's transient runs, `figs/` |
 | `starr-runs:/controller/cal3_chat`, `/controller/cal3_prefill` | steps 5 + 3 + 6 on the two FASRC calibration serving runs, all designs: `power_interleaved/`, `run_summary/`, `step3_tables/`, `steady/`, and the closed loop in `loop/N04_kz10_h10000` and `loop/N12_kz3_h10000` |
@@ -374,9 +375,13 @@ Only `reread` gaps can turn a bit flip into a wrong answer; `evicted` data was o
 before anyone read it.
 
 KV read bytes are an estimate from token and block counts, not a measurement: a step reads
-the KV of every live token, the ones it writes included, and local (sliding-window) layers
-read it twice. That rule comes from the two traced decode steps below and matches them to
-the byte; prefill steps were not traced and are assumed to follow it. Step 9 measures the
+the KV of every live token, the ones it writes included. Global layers read it once and local
+(sliding-window) layers once per query head sharing a KV head (`engine_tap.kv_reads`): twice
+for Gemma 2 2B (8 query / 4 KV heads), four times for Gemma 3 270M (4 / 1). FlashAttention 2
+folds a KV head's query heads into one pass at decode only when there is no sliding window.
+That rule comes from the traced decode steps (the two Gemma 2 ones below and
+`starr-traces:/trace_gemma3_270m_b1_c2048`) and matches them to the byte; prefill steps were not
+traced and are assumed to follow it. Step 9 measures the
 real traffic.
 
 `gpu_energy_j` is the change of the GPU's NVML energy counter over one step. The counter

@@ -10,6 +10,7 @@ Functions (CPU unless marked):
   trace       [A100]            step 4b decode-step trace (or --dry)   -> traces:/<name>/
   sweep                         step 2 MFIT sweep of stack designs     -> runs:/thermal/<name>/
   quality_fetch                 step 7 datasets                        -> hf:/quality/
+  model_fetch [--repo R]        a Hugging Face model (default Gemma 3 270M) -> hf:/hub/
   quality     [A100]            step 7 KV bit-flip quality grid        -> runs:/quality/<name>/
   sim                           step 9 simulation of a traced step     -> runs:/sim/<name>/
   cpu / gpu                     any shell command in the repo, for everything else
@@ -334,12 +335,12 @@ def gpu(cmd: str, tracer: bool = False):
 
 @app.function(image=gpu_image, gpu=GPU, volumes=VOLUMES, cpu=8.0, memory=49152,
               timeout=3 * 3600)
-def calibrate(name: str = "cal_modal", window: float = 2.0):
+def calibrate(name: str = "cal_modal", window: float = 2.0, model: str = "google/gemma-2-2b-it"):
     """Steps 4a + 5: two serving runs with energy logging, then the logic power fit.
 
     Same workloads as the FASRC calibration (README, "Power model"). Output in runs:/<name>/:
     chat/, prefill/ (traffic.csv ...), logic_params_a100.json, calibration_report.txt,
-    power_chat/, power_prefill/.
+    power_chat/, power_prefill/. `model` must already be in hf:/hub (see model_fetch).
     """
     c = f"{RUNS}/{_safe(name)}"
     env = _gpu_env()
@@ -354,7 +355,7 @@ def calibrate(name: str = "cal_modal", window: float = 2.0):
         f" --output-len lognormal:30,0.5 | tail -3", env)
     for w in ("chat", "prefill"):
         _sh(f"{py} stack3d/workload/serve_trace.py --workload {c}/{w}.jsonl --out {c}/{w}"
-            f" 2>&1 | grep -vE 'WARNING|^INFO ' | tail -30", env)
+            f" --model {shlex.quote(model)} 2>&1 | grep -vE 'WARNING|^INFO ' | tail -30", env)
         runs_vol.commit()
     _sh(f"{py} stack3d/power/power_model.py calibrate --run-dir {c}/chat {c}/prefill"
         f" --window {window} --out {c}/logic_params_a100.json 2>&1"
@@ -371,6 +372,22 @@ def quality_fetch():
     try:
         _sh(f"python stack3d/quality/quality_grid.py fetch --out {HF}/quality",
             env={"HF_HOME": "/tmp/hf-download"})
+    finally:
+        hf_vol.commit()
+
+
+@app.function(image=data_image, volumes=VOLUMES, cpu=2.0, memory=8192, timeout=3600,
+              secrets=[modal.Secret.from_name("huggingface-secret")])
+def model_fetch(repo: str = "google/gemma-3-270m-it"):
+    """Download a Hugging Face model into hf:/hub, where the GPU functions read it offline.
+
+    Gated models (all Gemma) need the license accepted by the account behind huggingface-secret.
+    """
+    try:
+        _sh(f"python -c 'import sys; from huggingface_hub import snapshot_download;"
+            f" print(snapshot_download(sys.argv[1], cache_dir=sys.argv[2],"
+            f" allow_patterns=[\"*.json\", \"*.safetensors\", \"*.model\", \"*.txt\"]))'"
+            f" {shlex.quote(repo)} {HF}/hub && du -sh {HF}/hub/*")
     finally:
         hf_vol.commit()
 
