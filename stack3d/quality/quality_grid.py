@@ -28,6 +28,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 import time
 
@@ -92,11 +93,25 @@ def read_grid(path):
     with open(path) as f:
         for r in csv.DictReader(f):
             g[r['class']].append(float(r['rate']))
+    pairs = os.path.join(os.path.dirname(os.path.abspath(path)), 'pairs.csv')      # written by `cases`: named (p_local, p_global)
+    if os.path.exists(pairs):
+        with open(pairs) as f:
+            g['pairs'] = [(r['name'], float(r['p_local']), float(r['p_global'])) for r in csv.DictReader(f)]
     return g
 
 
 def cells(grid):
+    if grid.get('pairs'):
+        seen = []
+        for _, pl, pg in grid['pairs']:
+            if (pl, pg) not in seen: seen.append((pl, pg))
+        return seen
     return [(pl, pg) for pl in grid['local_kv'] for pg in grid['global_kv']]
+
+
+def pair_names(grid, pl, pg):
+    """The configurations (from `cases`) that share one cell."""
+    return [n for n, a, b in grid.get('pairs', []) if a == pl and b == pg]
 
 
 def lookup(grid, p_local, p_global, rtol=1e-6):
@@ -178,6 +193,47 @@ def cmd_grid(a):
                                                          ' '.join('%.2e' % x for x in g[c])))
 
 
+def cmd_cases(a):
+    """Step 7 driven by step 6: one cell per (design, phase, configuration) at its own Eq 6 rates, x1 and x10 pessimism
+    (--pessimism), feasible configurations only. Writes grid.csv (the rate lists, for lookup()) and pairs.csv."""
+    key = ('tag', 'case', 'placement', 'controller')
+    pess = [x.strip() for x in a.pessimism.split(',')]
+    cols = {'1': 'bit_error_rate', '2': 'x2', '5': 'x5', '10': 'x10'}
+    pairs, rates = [], {c: set() for c in CLASSES}
+    for d in a.step6:
+        with open(os.path.join(d, 'refresh_energy.csv')) as f:
+            en = {tuple(r[k] for k in key): r for r in csv.DictReader(f)}
+        with open(os.path.join(d, 'error_rates.csv')) as f:
+            by = {}
+            for r in csv.DictReader(f):
+                if r['class'] in CLASSES: by.setdefault(tuple(r[k] for k in key), {})[r['class']] = r
+        for k, rr in by.items():
+            e = en.get(k)
+            if e is None or e['can_keep_up'] != '1' or len(rr) < 2: continue
+            if a.designs and not re.search(a.designs, k[0]): continue
+            if a.phases and k[1] not in a.phases.split(','): continue
+            cfg = e['config'] or '%s+%s' % (k[2], k[3])
+            if a.configs and cfg not in a.configs.split(','): continue
+            for x in pess:
+                pl, pg = (float(rr[c][cols[x]]) for c in CLASSES)
+                if pl <= 0 and pg <= 0: continue
+                pl, pg = (_sig(v) if v > 0 else 0.0 for v in (pl, pg))
+                pairs.append(('%s/%s/%s/x%s' % (os.path.basename(os.path.dirname(os.path.abspath(d))), k[0], cfg, x) if len(a.step6) > 1
+                              else '%s/%s/%s/x%s' % (k[0], k[1], cfg, x), pl, pg))
+                rates['local_kv'].add(pl); rates['global_kv'].add(pg)
+    if not pairs: raise SystemExit('no feasible configurations match')
+    os.makedirs(a.out, exist_ok=True)
+    g = {c: sorted({0.0} | rates[c]) for c in CLASSES}
+    write_grid(os.path.join(a.out, 'grid.csv'), g, {'step6': [os.path.abspath(d) for d in a.step6], 'designs': a.designs, 'phases': a.phases,
+                                                     'configs': a.configs, 'pessimism': pess, 'cases': len(pairs)})
+    with open(os.path.join(a.out, 'pairs.csv'), 'w', newline='') as f:
+        w = csv.writer(f); w.writerow(['name', 'p_local', 'p_global'])
+        for n, pl, pg in pairs: w.writerow([n, '%.3e' % pl, '%.3e' % pg])
+    distinct = len({(pl, pg) for _, pl, pg in pairs})
+    print('%d cases, %d distinct cells (+ the no-flip cell) -> %s' % (len(pairs), distinct, a.out))
+    for n, pl, pg in pairs: print('  %-44s local %.3e  global %.3e' % (n, pl, pg))
+
+
 # ------------------------------------------------------------------------------------------------ summarize
 def load_raw(out):
     """(metric, p_local, p_global, seed) -> per-item values; plus counters."""
@@ -226,6 +282,10 @@ def summarize(out):
                     'flipped_bits_global': int(np.mean([float(r['flipped_bits_global']) for r in rs])),
                     'nonfinite_kv': int(np.mean([float(r['nonfinite_kv']) for r in rs])),
                     'perplexity': '%.5g' % math.exp(float(np.nanmean(item))) if m == 'nll' and ok.any() else ''})
+    gp = os.path.join(out, 'grid.csv')
+    grid = read_grid(gp) if os.path.exists(gp) else {}
+    for r in res:
+        r['cases'] = ';'.join(pair_names(grid, float(r['p_local']), float(r['p_global'])))
     path = os.path.join(out, 'quality_grid.csv')
     with open(path, 'w', newline='') as f:
         w = csv.DictWriter(f, fieldnames=list(res[0])); w.writeheader(); w.writerows(res)
@@ -237,13 +297,16 @@ def cmd_summarize(a):
     bad = [r for r in res if not r['within_noise']]
     print('%d cells -> %s; %d outside noise' % (len(res), path, len(bad)))
     for r in res:
-        print('%-4s pL %-9s pG %-9s %s delta %s CI [%s, %s] %s' % (r['metric'], r['p_local'], r['p_global'],
-              r['mean'], r['delta'], r['ci_low'], r['ci_high'], 'ok' if r['within_noise'] else 'CHANGED'))
+        print('%-4s pL %-9s pG %-9s %s delta %s CI [%s, %s] nan_items %s %s  %s' % (r['metric'], r['p_local'], r['p_global'],
+              r['mean'], r['delta'], r['ci_low'], r['ci_high'], r['nan_items'], 'ok' if r['within_noise'] else 'CHANGED', r.get('cases', '')))
 
 
 # ------------------------------------------------------------------------------------------------ run / check
 def cmd_run(a):
     import evals
+    import kv_faults as kf
+    kf.ECC_WORD_BITS = int(getattr(a, 'ecc', 0) or 0)
+    if kf.ECC_WORD_BITS: print('ECC: %d-bit words, single flips corrected' % kf.ECC_WORD_BITS, flush=True)
     grid = read_grid(a.grid)
     todo = cells(grid)
     todo = [c for i, c in enumerate(todo) if i % a.num_tasks == a.task_id]
@@ -289,7 +352,7 @@ def cmd_run(a):
                         print(' '.join('%s=%s' % (k, row[k]) for k in fields[:9] + ['nonfinite_kv', 'seconds']), flush=True)
     if a.task_id == 0:
         with open(os.path.join(a.out, 'meta.json'), 'w') as f:
-            json.dump(ev.meta(), f, indent=1)
+            json.dump(dict(ev.meta(), ecc_word_bits=kf.ECC_WORD_BITS), f, indent=1)
 
 
 def cmd_check(a):
@@ -311,6 +374,11 @@ def main(argv=None):
     g.add_argument('--bits-local', type=float, default=4096 * 13 * 4096 * 8)
     g.add_argument('--bits-global', type=float, default=6144 * 13 * 4096 * 8)
     g.add_argument('--rates', default='', help='comma-separated rates to use for both classes instead')
+    c = sub.add_parser('cases', help='one cell per step 6 configuration at its own rates (pairs.csv), instead of a grid')
+    c.add_argument('--step6', nargs='+', required=True); c.add_argument('--out', required=True)
+    c.add_argument('--designs', default='', help='regex on design tags, e.g. ^N04_kz1p5_h5000$')
+    c.add_argument('--phases', default='decode'); c.add_argument('--configs', default='', help='e.g. C,D,E,F,G (default: all feasible)')
+    c.add_argument('--pessimism', default='1,10', help='Eq 6 pessimism factors to include: 1, 2, 5, 10')
     for name in ('run', 'check'):
         r = sub.add_parser(name)
         r.add_argument('--data', required=True, help='directory written by fetch')
@@ -327,9 +395,10 @@ def main(argv=None):
             r.add_argument('--limit', type=int, default=0, help='cap items per metric (testing)')
             r.add_argument('--task_id', type=int, default=0); r.add_argument('--num_tasks', type=int, default=1)
             r.add_argument('--smoke', action='store_true', help='only the no-flip cell and the highest cell')
+            r.add_argument('--ecc', type=int, default=0, help='ECC word size in bits (e.g. 64): single flips per word are corrected, 0 = none')
     s = sub.add_parser('summarize'); s.add_argument('--out', required=True)
     a = p.parse_args(argv)
-    {'fetch': cmd_fetch, 'grid': cmd_grid, 'run': cmd_run, 'summarize': cmd_summarize, 'check': cmd_check}[a.cmd](a)
+    {'fetch': cmd_fetch, 'grid': cmd_grid, 'cases': cmd_cases, 'run': cmd_run, 'summarize': cmd_summarize, 'check': cmd_check}[a.cmd](a)
 
 
 if __name__ == '__main__':

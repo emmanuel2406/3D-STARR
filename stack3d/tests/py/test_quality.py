@@ -180,3 +180,42 @@ def test_summarize_nan_rules(tmp_path):
     acc = r[('mmlu', 1e-3)]
     assert acc['nan_items'] == int((base_acc == 0).sum()) and acc['within_noise'] == 0   # same accuracy, but NaN outputs
     assert float(acc['delta']) == 0
+
+
+# ------------------------------------------------------------------------------------------------ cases and ECC
+def test_cases_from_step6_at_their_own_rates(step6, tmp_path):
+    out = tmp_path / 'cases'
+    qg.main(['cases', '--step6', str(step6), '--out', str(out), '--pessimism', '1,10'])
+    g = qg.read_grid(out / 'grid.csv')
+    names = {n: (pl, pg) for n, pl, pg in g['pairs']}
+    assert names['S1/decode/interleaved+per_layer_relaxed/x1'] == pytest.approx((1e-9, 4e-8))
+    assert names['S1/decode/interleaved+per_layer_relaxed/x10'] == pytest.approx((1e-8, 4e-7))
+    assert not any(n.startswith('HOT/') for n in names)                         # cannot keep up: not a physical configuration
+    assert not any('stack_wide' in n for n in names)                            # no relaxed rows: rates are 0, nothing to test
+    cs = qg.cells(g)
+    assert len(cs) == len(names) and (0.0, 0.0) not in cs and all(pl > 0 or pg > 0 for pl, pg in cs)
+    assert qg.pair_names(g, 1e-9, 4e-8) == ['S1/decode/interleaved+per_layer_relaxed/x1']
+    with pytest.raises(SystemExit):                                              # nothing matches: say so instead of an empty run
+        qg.main(['cases', '--step6', str(step6), '--out', str(tmp_path / 'c2'), '--configs', 'nonsense'])
+    qg.main(['cases', '--step6', str(step6), '--out', str(tmp_path / 'c3'), '--designs', '^S2$', '--pessimism', '1'])
+    assert [n for n, _, _ in qg.read_grid(tmp_path / 'c3' / 'grid.csv')['pairs']] == ['S2/decode/interleaved+per_layer_relaxed/x1']
+
+
+def test_ecc_keeps_only_double_hits_per_word():
+    pos = np.array([0, 5, 64, 130, 131, 200, 1000, 1023], dtype=np.int64)
+    kept = kf.ecc_filter(pos, 64)
+    assert kept.tolist() == [0, 5, 130, 131, 1000, 1023]                        # words 0, 2 and 15 hit twice; 64 and 200 alone
+    assert kf.ecc_filter(pos, 0).tolist() == pos.tolist()
+    assert kf.ecc_filter(pos[:1], 64).size == 0
+    # through plan_flips: with ECC the flipped bits are a subset of the raw flips, and far fewer at a sparse rate
+    arr0 = np.zeros(1 << 20, dtype=np.uint16)
+    a = arr0.copy(); k_raw = kf.flip_u16(a, 1e-4, 1, 2, 3, 0)
+    kf.ECC_WORD_BITS = 64
+    try:
+        b = arr0.copy(); k_ecc = kf.flip_u16(b, 1e-4, 1, 2, 3, 0)
+    finally:
+        kf.ECC_WORD_BITS = 0
+    assert 0 < k_ecc < k_raw / 10 and np.all((b & ~a) == 0)                   # ECC flips are a subset of the raw flips
+    # expected double-hit words at p: n_words * C(64,2) p^2 ~ 2016 p^2 per word
+    n_words = (1 << 20) * 16 // 64
+    assert k_ecc == pytest.approx(2 * n_words * 2016 * 1e-8, rel=0.5)

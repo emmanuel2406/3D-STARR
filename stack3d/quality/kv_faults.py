@@ -79,12 +79,28 @@ def element_masks(positions):
     return uniq, np.bitwise_or.reduceat(mask, start).astype(np.uint16)    # distinct bits: OR == XOR
 
 
+# ECC: 0 = none (every flip reaches the model). N > 0 = single-error-correcting code over N-bit words: a word with one
+# flipped bit is corrected on read, a word with two or more is not (SECDED detects a double error; the data is still
+# wrong), so only those flips stay. Set from the command line (quality_grid.py run --ecc 64).
+ECC_WORD_BITS = 0
+
+
+def ecc_filter(positions, word_bits):
+    """Keep the bit positions whose word (position // word_bits) was hit at least twice."""
+    if word_bits <= 0 or len(positions) < 2:
+        return positions if word_bits <= 0 else positions[:0]
+    word = positions // word_bits
+    _, inv, cnt = np.unique(word, return_inverse=True, return_counts=True)
+    return positions[cnt[inv] >= 2]
+
+
 def plan_flips(n_elems, p, seed, item, layer, tensor):
-    """Which elements of one tensor flip and with which mask; also the number of bits flipped."""
+    """Which elements of one tensor flip and with which mask; also the number of bits flipped (after ECC, if any)."""
     rc, rp = rngs(seed, item, layer, tensor, p)
     k = flip_count(n_elems * BITS, p, rc)
-    idx, masks = element_masks(distinct_positions(n_elems * BITS, k, rp))
-    return idx, masks, k
+    pos = ecc_filter(distinct_positions(n_elems * BITS, k, rp), ECC_WORD_BITS)
+    idx, masks = element_masks(pos)
+    return idx, masks, len(pos)
 
 
 def flip_u16(arr, p, seed, item, layer, tensor):
@@ -161,7 +177,7 @@ def flip_cache(cache, classes, rates, seed, item):
         # copy and write it back through the view, into the storage the next forward pass reads
         work = t if t.is_contiguous() else t.contiguous()
         flat = work.view(torch.int16).view(-1)
-        if p >= DENSE_P:
+        if p >= DENSE_P and not ECC_WORD_BITS:      # with ECC the sparse path filters word by word
             k = _flip_dense(flat, p, seed, item, layer, j)
         else:
             idx, masks, k = plan_flips(t.numel(), p, seed, item, layer, j)
