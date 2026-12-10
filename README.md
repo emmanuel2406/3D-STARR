@@ -324,6 +324,23 @@ modal run --detach stack3d/modal_app/starr.py::sim --trace trace_b1_c512 --name 
 
 The `--opt` lines are the ones `stack3d_prep.py` writes to `stack3d.config`.
 
+**A whole design at once.** `stack3d/scripts/step9_modal.py` does both commands for every KV placement ×
+refresh controller of one design, one detached app per run, so the runs go on when your machine is off:
+
+```bash
+python stack3d/scripts/step9_modal.py survey                                   # optional: die temperatures of the 4-high designs, hottest first
+python stack3d/scripts/step9_modal.py prep    --design N04_kz1p5_h2500         # step 6, simulator inputs, manifest -> starr-runs:/step9_gemma3/
+python stack3d/scripts/step9_modal.py launch  --design N04_kz1p5_h2500 --dry   # print the 26 runs; without --dry, start them (a regex picks some)
+python stack3d/scripts/step9_modal.py watch   --design N04_kz1p5_h2500         # or status (apps, restarts) / progress (kernels done, time left)
+python stack3d/scripts/step9_modal.py collect --design N04_kz1p5_h2500         # -> starr-runs:/step9_gemma3/sim_results_<design>.csv, and a table
+```
+
+The 26 runs are refresh off, the 5 placement baselines × 3 controllers (`stack_wide`, `per_layer`,
+`per_layer_relaxed`), and the 5 baselines with every die fixed at 1× and at 2× the base refresh rate. The fixed
+rates are reference points: step 6 did not choose them, so a hot die may be refreshed too rarely. The defaults
+are the Gemma 3 270M trace and serving run with the Gemma 2 power fit (`prep --help` lists the options). A run
+takes 40 minutes to 2 hours on 5 cores. The results for `N04_kz1p5_h2500` are on the volume.
+
 How it is put together:
 
 - **Images.** The NVBit tracer and its post-processing tools are built inside the image
