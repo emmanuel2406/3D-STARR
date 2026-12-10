@@ -151,6 +151,42 @@ def test_exported_files_round_trip_through_power_model_and_prep(run_dir, tmp_pat
         assert not all(c["refresh_keeps_up"] for c in info["configs"].values())
 
 
+def test_random_placement_from_a_run_to_the_simulator_map(run_dir, tmp_path):
+    """The number of pieces comes from the run (13 attention layers per KV class in the sample run); with --seeds each
+    seed is its own placement; stack3d_prep.py --placement-units puts every KV tensor on the die step 6 drew for it."""
+    out = tmp_path / "c"; tag = "N04_kz10_h10000"
+    assert from_run.Run(run_dir, LOGIC).traffic["local_kv"]["attn_layers"] == 13
+    sh("stack3d/controller/controller.py", "steady", "--net", NETS, "--only", "^%s.npz" % tag, "--run-dir", run_dir, "--power-params", LOGIC,
+       "--phases", "decode", "--placements", "interleaved,global_kv_hot_local_random,all_kv_cold", "--controllers", "stack_wide,per_layer_relaxed",
+       "--seeds", "0,1,2", "--out", out, "--stack3d")
+    d = out / "stack3d" / tag / "decode"
+    info = json.load(open(d / "args.json")); units = read(d / "placement_units.csv"); shares = read(d / "placement.csv")
+    assert len(info["configs"]) == (1 + 3 + 1) * 2 and not read(out / "skipped.csv")
+    assert {r["placement"] for r in read(out / "refresh_energy.csv")} == {"interleaved", "all_kv_cold"} | {"global_kv_hot_local_random_s%d" % s for s in range(3)}
+    rng = tmp_path / "ranges.csv"; rows = ["start_hex,end_hex,class,tensor_name", "7f0000000000,7f0000100000,weights,w"]
+    for i in range(26):                                                  # Gemma 2: local and global layers alternate
+        rows.append("%x,%x,%s,kv.model.layers.%d.self_attn.attn" % (0x7f0000100000 + i * 0x2000, 0x7f0000101000 + i * 0x2000, ("local_kv", "global_kv")[i % 2], i))
+    rng.write_text("\n".join(rows) + "\n")
+    cfg = tmp_path / "a100.config"; cfg.write_text("-gpgpu_n_mem 40\n-gpgpu_clock_domains 1410:1410:1410:1512\n")
+    placements = set()
+    for seed in range(3):
+        cid = "global_kv_hot_local_random_s%d+per_layer_relaxed" % seed
+        assert info["configs"][cid]["placement_units"] == ["local_kv"]
+        where = [int(u["layer"]) for u in units if u["placement"] == cid]; assert len(where) == 13
+        pr = tmp_path / ("prep%d" % seed)
+        sh("stack3d/tools/stack3d_prep.py", "--gpgpusim-config", cfg, "--ranges", rng, "--placement", d / "placement.csv", "--placement-id", cid,
+           "--placement-units", d / "placement_units.csv", "--refresh", d / "refresh_per_layer.csv", "--controller", cid,
+           "--class-bytes", info["configs"][cid]["class_bytes"], "--layer-capacity", "%.0f" % info["layer_capacity"], "--n-layers", info["n_layers"], "--out", pr)
+        local = [l.split() for l in open(pr / "stack3d_placement.map") if " local_kv " in l]
+        assert [x[3:].index("1") for x in local] == where and all(sorted(x[3:]) == ["0", "0", "0", "1"] for x in local)   # tensor k on the die of piece k
+        glob_sh = [float(r["share"]) for r in shares if r["placement"] == cid and r["class"] == "global_kv"]
+        for x in (l.split() for l in open(pr / "stack3d_placement.map") if " global_kv " in l):
+            assert [float(v) for v in x[3:]] == pytest.approx(glob_sh, abs=1e-6)                                         # the hot class: by its class shares
+        placements.add(tuple(where))
+    assert len(placements) == 3                                           # three seeds, three placements
+    assert not [u for u in units if u["placement"].startswith(("interleaved", "all_kv_cold", "A"))]
+
+
 def test_loop_from_a_run(run_dir, tmp_path):
     out = sh("stack3d/controller/controller.py", "loop", "--net", os.path.join(NETS, "N04_kz10_h10000.npz"), "--run-dir", run_dir,
              "--power-params", LOGIC, "--placement", "interleaved,kv_hot_regions", "--controller", "stack_wide,per_region_relaxed",

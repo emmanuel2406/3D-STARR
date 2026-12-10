@@ -118,6 +118,17 @@ BUGS = [   # (name, file, text in the file, replacement)
     ('from_run: last partial bin not trimmed', RUN, "        if 0 < last < bin_s * (1 - 1e-9):", "        if False:"),
     ('from_run: stored bytes not the peak', RUN,
      "    size = pm.peak_class_bytes(rows, meta)", "    size = {c: v * 0.5 for c, v in pm.peak_class_bytes(rows, meta).items()}"),
+    ('low-KV baseline fills the hottest dies', CTRL, "order = groups if name == 'all_kv_hot' else groups[::-1]", "order = groups"),
+    ('random placement ignores the seed', CTRL,
+     "rng = np.random.default_rng(P['placement']['random_seed'] if seed is None else seed)", "rng = np.random.default_rng(0)"),
+    ('random class spread evenly instead of piece by piece', CTRL,
+     "a, where = _fill_random(size[rnd], free, cells, random_units(rnd, traffic, P), rng)", "a, where = _fill_uniform(size[rnd], free), []"),
+    ('random pieces drawn without regard to free space', CTRL, "l = int(rng.choice(cells.N, p=w / w.sum()))", "l = int(rng.choice(np.flatnonzero(w > 0)))"),
+    ('random placement: hot class not on the hottest die', CTRL,
+     "hot, rnd = RANDOM_PLACEMENTS[name]\n        put(hot, _fill_ordered(size[hot], free, groups))",
+     "hot, rnd = RANDOM_PLACEMENTS[name]\n        put(hot, _fill_uniform(size[hot], free))"),
+    ('pieces of a random placement not taken from the run', RUN, "'attn_layers': layers.get(c, 0)", "'attn_layers': 0"),
+    ('placement_units.csv names the wrong die', CTRL, "wu.writerow([cid, c, u, l])", "wu.writerow([cid, c, u, 0])"),
 ]
 
 

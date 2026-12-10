@@ -22,6 +22,7 @@ NET = os.environ.get('STACK3D_TEST_NETS', os.path.join(HERE, '..', 'data', 'nets
 
 def params(**over):
     P = C.load_params(); P['power']['stack']['layer_capacity_bytes'] = 16e9
+    P['placement']['random_units'] = {'local_kv': 13, 'global_kv': 13}     # Gemma 2 2B: 13 attention layers per KV class
     for k, v in over.items():
         sec, key = k.split('__'); (P['power'][sec[6:]] if sec.startswith('power_') else P[sec])[key] = v
     return P
@@ -275,6 +276,73 @@ def test_hot_placements_really_use_the_hottest_cells():
     except ValueError: pass
 
 
+def test_cold_placement_mirrors_hot():
+    m = model('N08_kz10_h10000'); cells = C.Cells(m, 'hotcool', P0); t = cells.tmax(m.steady(m.nominal))
+    tl = np.array([t[cells.layer == l].max() for l in range(m.N)])
+    hot = C.make_placement('all_kv_hot', cells, TRAFFIC, t, P0, 'layer'); cold = C.make_placement('all_kv_cold', cells, TRAFFIC, t, P0, 'layer')
+    kv = lambda a: cells.per_layer(a['local_kv'] + a['global_kv'])
+    assert close(kv(hot)[np.argmax(tl)], 6.5) and close(kv(cold)[np.argmin(tl)], 6.5)            # all KV in the hottest / in the coolest layer
+    assert np.argmax(tl) != np.argmin(tl) and close(kv(cold)[np.argmax(tl)], 0.0)
+    cold_r = C.make_placement('all_kv_cold', cells, TRAFFIC, t, P0, 'region')
+    assert close((cold_r['local_kv'] + cold_r['global_kv'])[np.argsort(t)[:2]].sum(), 6.5)       # region granularity: the coolest cells first
+    big = copy.deepcopy(TRAFFIC); big['global_kv']['stored_GB'] = 40.0                           # spills from the coolest layer upwards
+    g = cells.per_layer(C.make_placement('all_kv_cold', cells, big, t, P0, 'layer')['global_kv']); order = np.argsort(tl)
+    assert close(g[order[0]], 16.0) and close(g[order[1]], 16.0) and close(g[order[2]], 8.0) and close(g[order[3:]].sum(), 0.0)
+    # with a per-layer controller, KV that sits cold is refreshed no more often than KV that sits hot, so it is never exposed longer
+    for tag in ('N08_kz10_h10000', 'N12_kz3_h10000'):
+        mm = model(tag)
+        h = C.solve_steady(mm, P0, TRAFFIC, PREFILL, 'all_kv_hot', 'per_layer_relaxed'); c = C.solve_steady(mm, P0, TRAFFIC, PREFILL, 'all_kv_cold', 'per_layer_relaxed')
+        assert c['p']['global_kv'] <= h['p']['global_kv'] and c['p']['local_kv'] <= h['p']['local_kv'], tag
+        assert h['p']['global_kv'] > 0
+
+
+def test_random_placement():
+    m = model('N08_kz10_h10000'); cells = C.Cells(m, 'hotcool', P0); t = cells.tmax(m.steady(m.nominal))
+    tl = np.array([t[cells.layer == l].max() for l in range(m.N)]); hottest = int(np.argmax(tl))
+    for name, hot, rnd in (('global_kv_hot_local_random', 'global_kv', 'local_kv'), ('local_kv_hot_global_random', 'local_kv', 'global_kv')):
+        d = {}; a = C.make_placement(name, cells, TRAFFIC, t, P0, 'layer', d)
+        ref = C.make_placement(hot + '_hot', cells, TRAFFIC, t, P0, 'layer')
+        assert np.allclose(a[hot], ref[hot]) and close(cells.per_layer(a[hot])[hottest], 3.25)     # the hot class: exactly as in <class>_hot
+        where = d['units'][rnd]; piece = 3.25 / 13
+        assert list(d['units']) == [rnd] and len(where) == 13 and all(0 <= l < m.N for l in where)
+        assert np.allclose(cells.per_layer(a[rnd]), np.bincount(where, minlength=m.N) * piece)     # every piece whole on the die it drew
+        assert len(set(where)) > 1                                                                 # 13 draws over 8 dies: not all on one
+        assert np.allclose(cells.per_layer(a['weights']), 5.2 * (16.0 - cells.per_layer(a[hot] + a[rnd])) / (128.0 - 6.5))   # weights: evenly over what is free
+        # the seed: same seed same placement, name_s<seed> = placement.random_seed, another seed another placement
+        d2 = {}; b = C.make_placement(name, cells, TRAFFIC, t, P0, 'layer', d2)
+        assert d2 == d and all(np.array_equal(a[c], b[c]) for c in C.CLASSES)
+        d0 = {}; C.make_placement(name + '_s0', cells, TRAFFIC, t, P0, 'layer', d0); assert d0 == d
+        P = params(); P['placement']['random_seed'] = 7
+        d7, d7s = {}, {}; C.make_placement(name, cells, TRAFFIC, t, P, 'layer', d7); C.make_placement(name + '_s7', cells, TRAFFIC, t, P0, 'layer', d7s)
+        assert d7 == d7s and d7 != d
+        dr = {}; ar = C.make_placement(name, cells, TRAFFIC, t, P0, 'region', dr)                    # per-region controllers: the same dies
+        assert dr == d and np.allclose(cells.per_layer(ar[rnd]), cells.per_layer(a[rnd]))
+        # over many seeds a die gets the random class in proportion to its free space (here: the hot class takes 12 of 16 GB of one die)
+        big = copy.deepcopy(TRAFFIC); big[hot]['stored_GB'] = 12.0
+        free = np.full(m.N, 16.0); free[hottest] -= 12.0
+        mean = np.mean([cells.per_layer(C.make_placement('%s_s%d' % (name, s), cells, big, t, P0)[rnd]) for s in range(400)], axis=0) / 3.25
+        assert np.abs(mean - free / free.sum()).max() < 0.02 and mean[hottest] < 0.06, mean
+    # the number of pieces: placement.random_units, else the attention layers that come with the run; neither is an error
+    P = params(); P['placement']['random_units'] = {'local_kv': 0, 'global_kv': 0}
+    try: C.make_placement('global_kv_hot_local_random', cells, TRAFFIC, t, P); assert False, 'no number of pieces'
+    except ValueError as e: assert 'random_units' in str(e)
+    tr = copy.deepcopy(TRAFFIC); tr['local_kv']['attn_layers'] = 15; d = {}
+    C.make_placement('global_kv_hot_local_random', cells, tr, t, P, 'layer', d); assert len(d['units']['local_kv']) == 15
+    P['placement']['random_units']['local_kv'] = 4; d = {}
+    C.make_placement('global_kv_hot_local_random', cells, tr, t, P, 'layer', d); assert len(d['units']['local_kv']) == 4
+    # a piece only goes where it fits whole; when no die has room for one, it is spread over what is left
+    full = copy.deepcopy(TRAFFIC); full['global_kv']['stored_GB'] = 100.0; full['local_kv']['stored_GB'] = 26.0; full['weights']['stored_GB'] = 1.0
+    P = params(); P['placement']['random_units'] = {'local_kv': 2, 'global_kv': 13}; d = {}
+    a = C.make_placement('global_kv_hot_local_random', cells, full, t, P, 'layer', d)                # 100 GB of global KV leaves 12 + 16 GB free: one 13 GB piece fits
+    assert d['units']['local_kv'][1] == -1 and d['units']['local_kv'][0] >= 0 and close(a['local_kv'].sum(), 26.0) and (sum(a.values()) <= cells.cap + 1e-9).all()
+    assert C.split_placement('local_kv_hot_global_random_s12') == ('local_kv_hot_global_random', 12) and C.split_placement('all_kv_hot') == ('all_kv_hot', None)
+    assert C.with_seeds(['interleaved', 'global_kv_hot_local_random', 'local_kv_hot_global_random_s9'], [0, 3]) == \
+        ['interleaved', 'global_kv_hot_local_random_s0', 'global_kv_hot_local_random_s3', 'local_kv_hot_global_random_s9']
+    assert C.with_seeds(list(C.PLACEMENTS), []) == list(C.PLACEMENTS)
+    try: C.make_placement('all_kv_warm', cells, TRAFFIC, t, P0); assert False
+    except ValueError: pass
+
+
 def test_properties_of_every_solution():
     count = 0
     for tag in TAGS:
@@ -444,6 +512,19 @@ def test_output_files_are_consistent():
             assert abs(sum(float(r['GB']) for r in G if r['class'] == c) - gb) < 1e-3 and abs(sum(float(r['share_of_class']) for r in G if r['class'] == c) - 1) < 1e-4
         if e['placement'] == 'interleaved' and e['controller'] == 'stack_wide': assert e['config'] == 'A' and abs(float(e['refresh_W_vs_A']) - 1) < 1e-9
     assert {r['config'] for r in en} == {'', 'A', 'B', 'C', 'D', 'E', 'F', 'G'}
+    # the stack3d files: placement_units.csv lists the die of every piece of the randomly placed class, and agrees with placement.csv
+    s3 = os.path.join(out, 'stack3d'); C.write_stack3d(res, P0, s3)
+    d = os.path.join(s3, m.tag, 'decode'); info = __import__('json').load(open(os.path.join(d, 'args.json')))
+    units = list(csv.DictReader(open(os.path.join(d, 'placement_units.csv')))); shares = list(csv.DictReader(open(os.path.join(d, 'placement.csv'))))
+    ids = {cid for cid, c in info['configs'].items() if c['placement_units']}
+    assert ids == {u['placement'] for u in units} and len(ids) == 2 * len(C.CONTROLLERS)
+    for cid in ids:
+        (cls,) = info['configs'][cid]['placement_units']; assert cls == C.RANDOM_PLACEMENTS[info['configs'][cid]['placement']][1]
+        mine = [u for u in units if u['placement'] == cid]
+        assert [int(u['unit']) for u in mine] == list(range(13)) and {u['class'] for u in mine} == {cls}
+        for l in range(m.N):
+            sh = [float(r['share']) for r in shares if r['placement'] == cid and r['class'] == cls and int(r['layer']) == l]
+            assert abs(sum(sh) - sum(int(u['layer']) == l for u in mine) / 13) < 1e-8
     rng = rd('error_rate_range'); assert len(rng) == 2 and all(float(r['rate_1']) < float(r['rate_6']) <= 0.5 for r in rng)
 
 

@@ -121,7 +121,10 @@ python3 stack3d/tools/stack3d_prep.py \
 ```
 
 This writes `stack3d_placement.map`, `stack3d_refresh.cfg` (Eq 1 intervals in DRAM cycles) and
-`stack3d.config` (option lines). Without a real `ranges.csv`, a test-only one can be derived
+`stack3d.config` (option lines). For a step 6 random placement add
+`--placement-units placement_units.csv`: every tensor of that class then goes whole to the layer
+of its piece (piece k = the class's k-th tensor name in model order) instead of being split by
+the class shares. Without a real `ranges.csv`, a test-only one can be derived
 from a trace:
 
 ```bash
@@ -615,7 +618,29 @@ then reports refresh power (Eq 5), bandwidth lost (Eq 2, Eq 4) and bit-error rat
 | F | `weights_striped_kv_hot` | `per_layer_relaxed` |
 | G | `kv_hot_regions` | `per_region_relaxed`: per region of each die |
 
-All 6 × 5 combinations are solved; the other pairs are named `placement+controller`.
+All 9 × 5 combinations are solved; the other pairs are named `placement+controller`.
+
+**KV placement baselines.** "High" means the hottest dies, the ones that refresh most often.
+
+| Baseline | `--placements` | Where the KV cache goes |
+|---|---|---|
+| Uniform | `interleaved` | every class evenly over all dies (the stock address mapping) |
+| High KV | `all_kv_hot` | global KV, then local KV, fill the hottest dies first |
+| Low KV | `all_kv_cold` | global KV, then local KV, fill the coolest dies first |
+| High global, random local | `global_kv_hot_local_random` | global KV on the hottest dies; each local-attention layer's KV whole on a die drawn at random |
+| High local, random global | `local_kv_hot_global_random` | local KV on the hottest dies; each global-attention layer's KV whole on a die drawn at random |
+
+- Weights go evenly over the space that is left, in all five.
+- **Random** = the class is cut into one piece per attention layer (15 local and 3 global for
+  Gemma 3 270M; the count comes from `kv_groups` in the run's `meta.json`, or
+  `placement.random_units` in `--params`). Each piece lands whole on one die, drawn with
+  probability in proportion to the die's free space.
+- **Seeds:** `--seeds 0,1,2,3,4` solves every random placement once per seed, named
+  `<placement>_s<seed>`. Without `--seeds` there is one draw, with `placement.random_seed` (0).
+  One draw is one sample; report the spread over seeds.
+- For step 9, `stack3d/<design>/<phase>/placement_units.csv` lists the die of every piece;
+  pass it to `stack3d_prep.py --placement-units` so each KV tensor sits on its own die.
+  `power_model.py` needs only `placement.csv`, which holds the same placement as class shares.
 
 **Inputs come straight from steps 4 and 5.** `--run-dir` takes a step 4a serving run
 (`traffic.csv`, `kv_idle.csv`, `meta.json`) and `from_run.py` reads it through
@@ -641,7 +666,7 @@ python3 stack3d/controller/controller.py loop --net $NET/N12_kz3_h10000.npz --ru
 | `refresh_energy.csv` | per config: total refresh W, ratio to config A, worst-die bandwidth left, time per token vs A |
 | `error_rates.csv`, `error_rate_range.csv` | Eq 6 bit-error rate per class, and the grid of rates step 7 should inject |
 | `placement.csv`, `refresh_per_region.csv` | GB of every class in every region, refresh step per region |
-| `stack3d/<design>/<phase>/` | `placement.csv` and `refresh_per_layer.csv` in the format of `stack3d_prep.py` and `power_model.py`, one id per config (A–G); `args.json` (class bytes, capacity, layers, channels) and `commands.txt` with the exact command lines |
+| `stack3d/<design>/<phase>/` | `placement.csv` and `refresh_per_layer.csv` in the format of `stack3d_prep.py` and `power_model.py`, one id per config (A–G); `placement_units.csv` (die of every piece of a randomly placed class); `args.json` (class bytes, capacity, layers, channels) and `commands.txt` with the exact command lines |
 
 - **Agreement with steps 5 and 9 is tested.** For every config, `power_model.py run` fed the
   exported files gives the controller's DRAM power per die (within 2 mW), and
