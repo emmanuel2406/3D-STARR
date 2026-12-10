@@ -226,6 +226,8 @@ What is there now:
 | `starr-runs:/thermal/modal_check` | step 2 for one design (`N04_kz10_h10000`), the first check on Modal |
 | `starr-hf:/quality` | step 7 datasets: `wikitext103_test.txt`, `mmlu_test.jsonl`, `mmlu_dev.jsonl`, `sources.json` (SHA-256s) |
 | `starr-runs:/quality/grid1` | step 7 on the error rates of `controller/cal3_chat` + `cal3_prefill`: `grid.csv`, `raw/`, `quality_grid.csv`, `meta.json` |
+| `starr-runs:/quality/grid3` | step 7 below 1e-9, where outputs stay finite: the grid step 10 should use (same files) |
+| `starr-runs:/quality/grid2` | grid3's rates with the earlier, non-nested flip count; superseded, kept for the record |
 
 Browse with `modal volume ls starr-runs /steps45`, download with `modal volume get`.
 
@@ -686,8 +688,9 @@ context is prefilled; then every stored bit of K and V flips independently with 
 `p_local` on the 13 sliding-window layers and `p_global` on the 13 full-attention layers (the same
 split as `local_kv` / `global_kv` in `ranges.csv`); then the rest of the text is fed through the
 flipped cache. KV written after the flip is never flipped (rows that are read get rewritten).
-The number of flips is Poisson(bits × p); positions come from a seeded stream that does not
-depend on p, so a larger rate flips a superset of the bits a smaller one does. A flip that makes
+The number of flips is the Poisson(bits × p) inverse CDF at a seeded uniform, and the positions
+come from a seeded stream; neither depends on p, so a larger rate flips a superset of the bits a
+smaller one does. A flip that makes
 a NaN or inf is kept.
 
 | Metric | Data | Per item |
@@ -705,6 +708,12 @@ the highest rate. On both FASRC calibration runs:
 |---|---|
 | local KV | 0, 5.73e-10, 1.37e-8, 3.25e-7, 7.75e-6, 1.85e-4, 4.40e-3 |
 | global KV | 0, 3.82e-10, 1.75e-8, 8.02e-7, 3.68e-5, 1.68e-3, 7.72e-2 |
+
+That range sits almost entirely where outputs are NaN (grid1, below). grid3 therefore uses
+`--rates 1e-11,2.5e-11,6.3e-11,1.6e-10,4e-10,1e-9` on both axes, chosen from grid1's measured
+share of flips that make an inf or NaN (about 1%) so that every cell is expected to have at
+most about 2 NaN items. Above 1e-9, grid1 is the record: `lookup` raises there, and step 10
+should count such a configuration as a fail.
 
 **Pass rule.** For every cell, the per-item change against the no-flip run (averaged over 3
 flip seeds) gets a paired bootstrap 95% CI; `within_noise` = 1 if it contains 0 and no item
@@ -733,9 +742,41 @@ score repeats exactly, the bits that differ after flipping equal the reported co
 dense rates), and a larger rate flips a superset. `test_quality.py` covers the flip math, the grid,
 the bootstrap and the lookup without a GPU.
 
-**Results (`starr-runs:/quality/grid1`, 2026-12-09).** All 49 cells × 3 seeds, 4 A100 containers,
-3.2 GPU-hours. Without flips: NLL 2.2564 (perplexity 9.55) on the 40 windows, MMLU 57.0%. Each
-cell shows the change against no flips, or `NaN k` when k items gave NaN; `*` = outside noise.
+**Results, grid3 (`starr-runs:/quality/grid3`, 2026-12-09).** All 49 cells × 3 seeds on 4 A100
+containers. Without flips: NLL 2.2564 (perplexity 9.55) on the 40 windows, MMLU 57.0%. Each cell
+shows the change against no flips, or `NaN k` when k items gave NaN; `*` = outside noise.
+
+| NLL: p_local \ p_global | 0 | 1e-11 | 2.5e-11 | 6.3e-11 | 1.6e-10 | 4e-10 | 1e-9 |
+|---|---|---|---|---|---|---|---|
+| 0, 1e-11 | 0 | 0 | 0 | +0.0002 | +0.0018 | +0.0059 * | +0.0165 * |
+| 2.5e-11 | 0.0000 * | 0.0000 * | 0 | +0.0003 | +0.0018 | +0.0060 * | +0.0165 * |
+| 6.3e-11 | 0 | 0 | 0 | +0.0003 | +0.0018 | +0.0060 * | +0.0165 * |
+| 1.6e-10 | NaN 1/40 * | NaN 1/40 * | NaN 1/40 * | NaN 1/40 * | NaN 1/40 * | NaN 1/40 * | NaN 1/40 * |
+| 4e-10, 1e-9 | NaN 2/40 * | NaN 2/40 * | NaN 2/40 * | NaN 2/40 * | NaN 2/40 * | NaN 2/40 * | NaN 2/40 * |
+
+| MMLU: p_local \ p_global | 0 … 1.6e-10 | 4e-10 | 1e-9 |
+|---|---|---|---|
+| 0 … 1.6e-10 | 0 (accuracy unchanged) | NaN 1/500 * | NaN 3/500 * |
+| 4e-10 | NaN 1/500 * | NaN 2/500 * | NaN 4/500 * |
+| 1e-9 | NaN 6/500 * | NaN 7/500 * | NaN 9/500 * |
+
+- **Passes on both metrics: p_local ≤ 6.3e-11 and p_global ≤ 1.6e-10.** The exceptions are
+  (2.5e-11, 0) and (2.5e-11, 1e-11): NLL moves by less than 1e-4 nats, consistently enough
+  that the CI excludes 0. The pass rule flags any consistent change; a tolerance would be
+  step 10's call.
+- **Of the step 6 configurations that keep up and have a non-zero KV rate, about 60% fall in
+  the passing region** (2,488 of 4,007 on the chat run, 2,358 of 4,230 on prefill). The rest
+  fail: either inside the grid but outside noise or NaN, or above 1e-9. `N12_kz3_h10000`
+  config C (1.1e-9 local, 4.0e-8 global) is above the grid.
+- Finite flips cost little: up to p_global = 1e-9 (about 100 flips over the 40 windows), NLL
+  rises by 0.0165 and nothing goes NaN. Failure comes from the rare flip that makes an inf or
+  NaN (0.69% of the 16,184 flips here). At these rates that is a handful of events, so the NaN
+  onset (p_local 1.6e-10 on NLL, p_global 4e-10 on MMLU) does not show that one class is more
+  fragile than the other.
+- Flips and NaN items never decrease as either rate grows, for every seed (the flip count is
+  nested). grid2, run with the earlier count, did not have that property.
+
+**Results, grid1 (`starr-runs:/quality/grid1`), the full step 6 range.** 3.2 A100-hours.
 
 | p_local \ p_global | 0 | 3.8e-10 | 1.8e-8 | 8.0e-7 | ≥ 3.7e-5 |
 |---|---|---|---|---|---|
@@ -755,12 +796,12 @@ cell shows the change against no flips, or `NaN k` when k items gave NaN; `*` = 
   the items that received at least one non-finite value. Flips that stay finite are mostly
   harmless: (0, 3.8e-10) moves MMLU accuracy by −0.0007, within noise, although −log P(answer)
   moves by +0.0009, which is outside it.
-- **No grid point above zero passes on NLL.** Every non-zero cell is outside noise, from
-  5.7e-10 (about 1 flip per window) upward. So any configuration step 6 gives a non-zero KV
-  rate fails at bf16. Example: `N12_kz3_h10000` config C (1.1e-9 local, 4.0e-8 global) rounds
-  up to (1.4e-8, 8.0e-7): every item NaN. Configurations with rate 0 pass: on both calibration
-  runs about 89% of the KV rates of configurations that keep up are 0 (for example every
-  configuration of `N04_kz10_h10000`), at every stack height.
+- **No grid1 point above zero passes on NLL.** Every non-zero cell is outside noise, from
+  5.7e-10 (about 1 flip per window) upward; grid3 resolves the region below. Example:
+  `N12_kz3_h10000` config C (1.1e-9 local, 4.0e-8 global) rounds up to (1.4e-8, 8.0e-7):
+  every item NaN. Configurations with rate 0 pass: on both calibration runs about 89% of the
+  KV rates of configurations that keep up are 0 (for example every configuration of
+  `N04_kz10_h10000`), at every stack height.
 - The chance that an item fails is about 1 − exp(−0.011 · bits · p): for a 6,144-token
   context (4.3e9 KV bits) that is 50% at p ≈ 1.5e-8. Below the grid, step 10 can use that
   expression instead of the lookup.
