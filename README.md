@@ -617,6 +617,7 @@ then reports refresh power (Eq 5), bandwidth lost (Eq 2, Eq 4) and bit-error rat
 | E | `all_kv_hot` | `per_layer_relaxed` |
 | F | `weights_striped_kv_hot` | `per_layer_relaxed` |
 | G | `kv_hot_regions` | `per_region_relaxed`: per region of each die |
+| H | `all_kv_cool` | `per_layer_relaxed`: the opposite of E, KV on the coolest dies (negative control) |
 
 All 9 × 5 combinations are solved; the other pairs are named `placement+controller`.
 
@@ -838,6 +839,42 @@ shows the change against no flips, or `NaN k` when k items gave NaN; `*` = outsi
 - The chance that an item fails is about 1 − exp(−0.011 · bits · p): for a 6,144-token
   context (4.3e9 KV bits) that is 50% at p ≈ 1.5e-8. Below the grid, step 10 can use that
   expression instead of the lookup.
+
+### Step 7 from the step 6 rates (cases)
+
+Instead of a grid, `cases` tests each configuration at exactly the rates step 6 gives it
+(`error_rates.csv`, feasible rows only, ×1 and ×10 pessimism), and `run --ecc 64` models a
+single-error-correcting code over 64-bit words: a word with one flipped bit is corrected on
+read, only words with two or more flips reach the model. Without `--ecc` the raw model runs
+as before.
+
+```bash
+python3 stack3d/quality/quality_grid.py cases --step6 STEADY_CHAT/ \
+    --designs '^(N04_kz1p5_h5000|N08_kz3_h10000)$' --phases decode --configs C,D,E,F,G --out q/
+modal run --detach stack3d/modal_app/starr.py::quality --name NAME --args "--ecc 64"   # or without
+```
+
+`quality_grid.csv` then carries a `cases` column naming the configuration(s) of each cell.
+
+**Pilot result (2026-12-10, 10 items, 1 seed; files in `stack3d/quality/results/cases_2026-12-10/`):**
+C–G on `N04_kz1p5_h5000` (111 °C, KV rates 4e-11 to 1.3e-9) and `N08_kz3_h10000` (100 °C,
+2e-12 to 5e-11), chat run, decode.
+
+- **Raw (no ECC):** 14 of 63 cells outside noise, every one of them because an item produced
+  NaN; every cell with no NaN item passes, with NLL changes under 0.03 nats. The cooler stack
+  passes everything at ×1 and ×10; the hot stack fails most ×10 cases and some ×1 cases
+  (1 to 5 NaN items of 10). The mechanism is one bit: a flip of bit 14 (the top exponent bit of
+  bf16) turns a value into ~10³⁸, the next attention matmul overflows, and the sequence's
+  output is NaN. That needs a value in [1, 2), so about 1 flip in 90 does it (grid1 measured 1.1%);
+  one evaluation item holds 5.2×10⁹ KV bits, so at 1e-9 per bit a few percent of 6,144-token contexts are hit. This is why the earlier grid
+  (lowest rate 5.7e-10) failed from its first non-zero cell.
+- **With 64-bit ECC:** 0 of 63 cells outside noise; every output is bit-identical to the
+  no-flip baseline (no double flip occurred in any word: expected ~10⁻⁷ per item at these rates).
+
+So relaxed KV refresh is lossless with the ECC that HBM stacks ship with, and without ECC it
+needs a KV error rate below about 1e-10 (the 100 °C stack) to be safe. The full-size run
+(40 windows, 500 questions, 3 seeds) is still to do; the pilot's ×1 passes on the hot stack are
+partly luck at 10 items.
 
 What it does not model:
 - Flips land once, evenly over the stored KV. Eq 6 is an average per bit read, and the bits really
