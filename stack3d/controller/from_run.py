@@ -20,6 +20,8 @@ What the controller takes from the run:
     stored bytes          power_model.peak_class_bytes (the same sizes power_model.py and stack3d_prep.py use for
                           relaxed-row fractions)
     bytes per decode step power_model.class_bytes_of averaged over decode steps (Eq 4, time per token)
+    attention layers      how many of the model's layers keep their KV in the class (meta.json kv_groups); the *_random
+                          placements put each layer's KV whole on one die
     read-gap histogram    for every byte read, how long it sat since its previous read. Rows read in consecutive
                           steps: the step time. Rows read after a pause: kv_idle.csv rows with ended_by = reread.
                           Evicted and end-of-run rows are never read again, so they cannot turn a bit flip into a
@@ -155,10 +157,13 @@ def traffic_from_run(rows, meta, idle_rows):
     per_step = {c: sum(pm.class_bytes_of(r)[c] for r in dec) / len(dec) for c in CLASSES}
     gaps = read_gap_histogram(rows, meta, idle_rows)
     mean_dt = sum(r['dt_s'] for r in dec) / len(dec)
+    layers = {}
+    for g in meta.get('kv_groups', []):
+        layers[g['cls']] = layers.get(g['cls'], 0) + int(g.get('n_layers', 0))
     T = {}
     for c in CLASSES:
         T[c] = {'stored_GB': size[c] / 1e9, 'bytes_per_step_GB': per_step[c] / 1e9,
-                'idle': gaps.get(c) or [(mean_dt, 1.0)]}
+                'idle': gaps.get(c) or [(mean_dt, 1.0)], 'attn_layers': layers.get(c, 0)}
     return T
 
 

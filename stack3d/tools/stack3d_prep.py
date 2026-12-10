@@ -4,6 +4,7 @@
 Inputs
   ranges.csv             start_hex,end_hex,class,tensor_name   (step 4)
   placement.csv          placement,class,layer,share           (step 6; share may be '*')
+  placement_units.csv    placement,class,unit,layer            (step 6, optional: --placement-units)
   refresh_per_layer.csv  controller,layer,trefi_strong_ns,trefi_relaxed_ns   (step 6)
   gpgpusim.config        for -gpgpu_clock_domains (DRAM clock) and -gpgpu_n_mem
 
@@ -11,6 +12,10 @@ Outputs (in --out)
   stack3d_placement.map  <start> <end> <class> <share_L0> ... | *
   stack3d_refresh.cfg    <layer> <trefi_strong_cyc> <trefi_relaxed_cyc> <relaxed_frac>
   stack3d.config         option lines to append to gpgpusim.config
+
+With --placement-units, a class that step 6 placed piece by piece (the *_random placements) is not spread by
+its class shares: every tensor of the class goes whole to the layer of its piece. Piece u is the class's u-th
+tensor name in model order (kv.model.layers.2... before kv.model.layers.10...).
 
 The C++ side only reads cycles and shares; every modelling choice lives here.
 """
@@ -103,6 +108,57 @@ def read_placement(path, placement_id, n_layers):
     return out
 
 
+def read_placement_units(path, placement_id, n_layers):
+    """class -> [layer of piece 0, layer of piece 1, ...]; -1 = the piece is spread by the class shares.
+    Empty if the file has no rows for this placement (it places nothing piece by piece)."""
+    got = {}
+    with open(path) as f:
+        for r in csv.DictReader(f):
+            if r["placement"].strip() != placement_id:
+                continue
+            cls = r["class"].strip()
+            if cls not in CLASSES:
+                raise PrepError(f"unknown class {cls!r} in {path}")
+            unit, layer = int(r["unit"]), int(r["layer"])
+            if not -1 <= layer < n_layers:
+                raise PrepError(f"layer {layer} out of range in {path}")
+            if unit in got.setdefault(cls, {}):
+                raise PrepError(f"piece {unit} of {placement_id}/{cls} is listed twice")
+            got[cls][unit] = layer
+    out = {}
+    for cls, d in got.items():
+        if sorted(d) != list(range(len(d))):
+            raise PrepError(f"pieces of {placement_id}/{cls} must be numbered 0..{len(d)-1}")
+        out[cls] = [d[u] for u in range(len(d))]
+    return out
+
+
+def natural_key(name):
+    """Sort key that compares the numbers inside a name as numbers."""
+    return [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", name)]
+
+
+def tensor_layers(ranges, placement, units, n_layers):
+    """tensor name -> layer, for the tensors of the classes placed piece by piece.
+
+    Checks that the pieces match the trace (one per tensor name) and that they add up to the class shares of
+    placement.csv, so the two step 6 files cannot come from different runs."""
+    out = {}
+    for cls, where in units.items():
+        names = sorted({name for _, _, c, name in ranges if c == cls}, key=natural_key)
+        if len(names) != len(where):
+            raise PrepError(f"{cls}: the placement has {len(where)} pieces but ranges.csv has {len(names)} tensors")
+        sh = placement.get(cls)
+        if sh is not None and all(l >= 0 for l in where):
+            for l in range(n_layers):
+                if abs(where.count(l) / len(where) - sh[l]) > 1e-6:
+                    raise PrepError(f"{cls}: pieces on layer {l} do not add up to its share {sh[l]:.6g} in placement.csv")
+        for name, l in zip(names, where):
+            if l >= 0:
+                out[(cls, name)] = l
+    return out
+
+
 def read_refresh(path, controller, n_layers):
     out = {}
     with open(path) as f:
@@ -165,6 +221,8 @@ def main(argv=None):
     p.add_argument("--ranges", required=True)
     p.add_argument("--placement", required=True)
     p.add_argument("--placement-id", required=True)
+    p.add_argument("--placement-units", help="placement_units.csv of step 6: one layer per KV tensor "
+                                             "for the classes a *_random placement puts down piece by piece")
     p.add_argument("--refresh", help="refresh_per_layer.csv (omit for refresh off)")
     p.add_argument("--controller")
     p.add_argument("--class-bytes", default="weights=0",
@@ -188,12 +246,16 @@ def main(argv=None):
     mhz = dram_mhz(a.gpgpusim_config)
     ranges = read_ranges(a.ranges)
     placement = read_placement(a.placement, a.placement_id, a.n_layers)
+    units = read_placement_units(a.placement_units, a.placement_id, a.n_layers) if a.placement_units else {}
+    on_layer = tensor_layers(ranges, placement, units, a.n_layers)
     os.makedirs(a.out, exist_ok=True)
 
     with open(os.path.join(a.out, "stack3d_placement.map"), "w") as f:
         f.write(f"# placement {a.placement_id}; start end class shares(L0..L{a.n_layers-1}) | *\n")
         for s, e, cls, name in ranges:
             sh = placement.get(cls)
+            if (cls, name) in on_layer:       # the whole tensor on one layer
+                sh = [1.0 if l == on_layer[(cls, name)] else 0.0 for l in range(a.n_layers)]
             tail = "*" if sh is None else " ".join(f"{x:.6g}" for x in sh)
             f.write(f"0x{s:x} 0x{e:x} {cls} {tail}\n")
 

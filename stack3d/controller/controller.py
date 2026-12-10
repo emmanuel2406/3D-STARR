@@ -52,9 +52,19 @@ DEFAULTS = {
         'hysteresis_C': 2.0,           # loop mode: a rate steps down only this far below the threshold
         'update_period_s': 0.01,       # loop mode: how often the controller looks at the temperatures
     },
+    'placement': {
+        'random_seed': 0,              # seed of a *_random placement named without a _s<seed> suffix
+        'random_units': {'local_kv': 0, 'global_kv': 0},    # pieces a randomly placed class is cut into, each put whole on one die;
+    },                                                      # 0: one piece per attention layer of the class (from the run's meta.json)
 }
 CLASSES = ('weights', 'local_kv', 'global_kv')
-PLACEMENTS = ('interleaved', 'global_kv_hot', 'local_kv_hot', 'all_kv_hot', 'weights_striped_kv_hot', 'kv_hot_regions')
+# The KV placement baselines:  uniform = interleaved,  high KV = all_kv_hot,  low KV = all_kv_cold,
+# high global + random local = global_kv_hot_local_random,  high local + random global = local_kv_hot_global_random.
+# "High" = the hottest dies, the ones that refresh most often. A random placement takes a seed: name_s<seed>.
+PLACEMENTS = ('interleaved', 'global_kv_hot', 'local_kv_hot', 'all_kv_hot', 'weights_striped_kv_hot', 'kv_hot_regions',
+              'all_kv_cold', 'global_kv_hot_local_random', 'local_kv_hot_global_random')
+RANDOM_PLACEMENTS = {'global_kv_hot_local_random': ('global_kv', 'local_kv'),       # name: (class on the hottest dies, class placed at random)
+                     'local_kv_hot_global_random': ('local_kv', 'global_kv')}
 CONTROLLERS = ('stack_wide', 'per_layer', 'per_layer_relaxed', 'per_region', 'per_region_relaxed')
 LETTER = {('interleaved', 'stack_wide'): 'A', ('interleaved', 'per_layer'): 'B', ('global_kv_hot', 'per_layer_relaxed'): 'C',
           ('local_kv_hot', 'per_layer_relaxed'): 'D', ('all_kv_hot', 'per_layer_relaxed'): 'E', ('weights_striped_kv_hot', 'per_layer_relaxed'): 'F',
@@ -225,6 +235,48 @@ def _fill_uniform(amount, free):
     return np.zeros_like(free) if tot <= 0 else amount * free / tot
 
 
+def split_placement(name):
+    """'global_kv_hot_local_random_s3' -> ('global_kv_hot_local_random', 3). Without a seed suffix: (name, None)."""
+    m = re.match(r'^(.+_random)_s([0-9]+)$', name)
+    return (m.group(1), int(m.group(2))) if m else (name, None)
+
+
+def with_seeds(placements, seeds):
+    """Every *_random placement named without a seed, once per seed: name_s<seed>. Other placements stay as they are."""
+    out = []
+    for p in placements:
+        out += ['%s_s%d' % (p, k) for k in seeds] if seeds and p in RANDOM_PLACEMENTS else [p]
+    return out
+
+
+def random_units(c, traffic, P):
+    """How many pieces a randomly placed class is cut into: placement.random_units, else its attention layers in the run."""
+    n = int(P['placement']['random_units'].get(c, 0)) or int(traffic[c].get('attn_layers', 0))
+    if n <= 0:
+        raise ValueError('random placement of %s needs its number of pieces: give --run-dir (one piece per attention layer) '
+                         'or set placement.random_units in --params' % c)
+    return n
+
+
+def _fill_random(amount, free, cells, units, rng):
+    """Cut the data into `units` equal pieces and put each piece whole on one die. The die is drawn at random among the dies
+    that still have room for the piece, with probability in proportion to their free space; inside the die the piece spreads in
+    proportion to free space. A piece no die has room for is spread over all free space.
+    Returns (GB per cell, die of each piece; -1 for a piece that was spread)."""
+    out = np.zeros_like(free); where = []
+    if amount <= 0: return out, where
+    u = amount / units
+    for _ in range(units):
+        left = np.maximum(free - out, 0.0); lf = cells.per_layer(left)
+        w = np.where(lf >= u * (1 - 1e-12), lf, 0.0)
+        if w.sum() > 0:
+            l = int(rng.choice(cells.N, p=w / w.sum())); g = np.flatnonzero(cells.layer == l)
+            out[g] += u * left[g] / left[g].sum(); where.append(l)
+        else:
+            out += _fill_uniform(u, left); where.append(-1)
+    return out, where
+
+
 def _fill_ordered(amount, free, groups):
     """Fill group after group (hottest first). Inside a group, in proportion to free space."""
     out = np.zeros_like(free); left = amount
@@ -236,10 +288,13 @@ def _fill_ordered(amount, free, groups):
     return out
 
 
-def make_placement(name, cells, traffic, t_cell, P, granularity='layer'):
+def make_placement(name, cells, traffic, t_cell, P, granularity='layer', detail=None):
     """GB of each class in each cell. t_cell = hottest-spot temperature of each cell, used to rank 'hot'.
     granularity 'layer': hot means the hottest layers (whole layers fill first). 'region': the hottest cells fill first.
-    (kv_hot_regions always works region by region inside each layer.)"""
+    (kv_hot_regions always works region by region inside each layer.)
+    A *_random placement puts one KV class down piece by piece (see _fill_random); name_s<seed> picks the seed. If `detail` is
+    a dict, detail['units'] = {class: die of each piece} for the class placed that way."""
+    name, seed = split_placement(name)
     size = {c: traffic[c]['stored_GB'] for c in CLASSES}
     free = cells.cap.copy()
     if sum(size.values()) > free.sum() + 1e-9:
@@ -266,8 +321,17 @@ def make_placement(name, cells, traffic, t_cell, P, granularity='layer'):
         put(hot, _fill_ordered(size[hot], free, groups))
         rest = [c for c in CLASSES if c != hot]; f0 = free.copy(); tot = sum(size[c] for c in rest)
         for c in rest: put(c, _fill_uniform(size[c], f0) if tot > 0 else np.zeros(cells.n))
-    elif name == 'all_kv_hot':
-        for c in prio: put(c, _fill_ordered(size[c], free, groups))
+    elif name in ('all_kv_hot', 'all_kv_cold'):
+        order = groups if name == 'all_kv_hot' else groups[::-1]          # cold: the coolest layers (or cells) fill first
+        for c in prio: put(c, _fill_ordered(size[c], free, order))
+        put('weights', _fill_uniform(size['weights'], free))
+    elif name in RANDOM_PLACEMENTS:
+        hot, rnd = RANDOM_PLACEMENTS[name]
+        put(hot, _fill_ordered(size[hot], free, groups))
+        rng = np.random.default_rng(P['placement']['random_seed'] if seed is None else seed)
+        a, where = _fill_random(size[rnd], free, cells, random_units(rnd, traffic, P), rng)
+        put(rnd, a)
+        if detail is not None: detail['units'] = {rnd: where}
         put('weights', _fill_uniform(size['weights'], free))
     elif name == 'weights_striped_kv_hot':
         w = np.zeros(cells.n); per = size['weights'] / cells.N; spill = 0.0
@@ -378,7 +442,8 @@ def solve_steady(model, P, traffic, case, placement, controller, scheme='hotcool
     traffic = fill_with_parked_kv(traffic, cells.cap.sum(), P)
     if granularity is None: granularity = 'region' if controller.startswith('per_region') else 'layer'
     T0 = model.steady(model.watts(pc, ps, case.dram(even_shares(cells.N), cells.N)))      # ranks 'hot' before data is placed
-    alloc = make_placement(placement, cells, traffic, cells.tmax(T0), P, granularity)
+    detail = {}
+    alloc = make_placement(placement, cells, traffic, cells.tmax(T0), P, granularity, detail)
     strong, relaxed = row_groups(alloc, cells, controller, P)
     acc = case.dram(layer_shares(alloc, cells), cells.N)
     # Refresh heats the DRAM and a hotter DRAM needs more refresh, so the two are solved together. Start from no refresh heat and
@@ -397,7 +462,7 @@ def solve_steady(model, P, traffic, case, placement, controller, scheme='hotcool
             'granularity': granularity, 'cells': cells, 'alloc': alloc, 'traffic': traffic, 'T': T, 'ks': ks, 'kr': kr, 'rho': rho, 'trefi_eff_ns': tref,
             'refresh_W': ref, 'access_W': acc, 'strong_GB': strong, 'relaxed_GB': relaxed, 'iterations': it, 'converged': converged,
             'p': error_rates(T, ks, kr, alloc, cells, traffic, controller, P), 'time_per_token': time_per_token(alloc, rho, cells, traffic),
-            'feasible': bool((rho < 1.0).all())}
+            'feasible': bool((rho < 1.0).all()), 'units': detail.get('units', {})}
 
 
 # ---------------------------------------------------------------------- over time (closed loop)
@@ -505,7 +570,10 @@ def write_stack3d(results, P, out, gpgpusim_config=''):
     """For each (design, case): placement.csv and refresh_per_layer.csv in the stack3d format, one id per placement + controller
     pair (its letter A-G, otherwise 'placement+controller'); the same id goes to --placement-id and --controller of
     stack3d_prep.py and power_model.py. args.json holds the other options those tools need to agree with this run
-    (class bytes, capacity, number of layers), and commands.txt ready-made command lines."""
+    (class bytes, capacity, number of layers), and commands.txt ready-made command lines.
+    placement_units.csv is for the *_random placements: the die of every piece of the class placed at random (piece u = the
+    class's u-th attention layer in model order). stack3d_prep.py --placement-units puts each KV tensor on its die with it;
+    placement.csv holds the same placement as shares per class, which is all the power model needs."""
     groups = {}
     for r in results: groups.setdefault((r['tag'], r['case']), []).append(r)
     cap_b = P['power']['stack']['layer_capacity_bytes']; base = P['power']['stack']['trefi_ns']
@@ -514,11 +582,15 @@ def write_stack3d(results, P, out, gpgpusim_config=''):
         info = {'tag': tag, 'case': case, 'n_layers': rs[0]['cells'].N, 'layer_capacity': cap_b, 'unused_rows': P['power']['stack']['unused_rows'],
                 'tRFC_ns': P['power']['dram']['trfc_ns'], 'channels_per_layer': rs[0].get('channels', P['power']['stack']['channels_per_layer']),
                 'gpgpusim_config': os.path.abspath(gpgpusim_config) if gpgpusim_config else '', 'configs': {}}
-        with open(os.path.join(d, 'placement.csv'), 'w', newline='') as fp, open(os.path.join(d, 'refresh_per_layer.csv'), 'w', newline='') as fr:
-            wp, wr = csv.writer(fp), csv.writer(fr)
+        with open(os.path.join(d, 'placement.csv'), 'w', newline='') as fp, open(os.path.join(d, 'refresh_per_layer.csv'), 'w', newline='') as fr, \
+                open(os.path.join(d, 'placement_units.csv'), 'w', newline='') as fu:
+            wp, wr, wu = csv.writer(fp), csv.writer(fr), csv.writer(fu)
             wp.writerow(['placement', 'class', 'layer', 'share']); wr.writerow(['controller', 'layer', 'trefi_strong_ns', 'trefi_relaxed_ns'])
+            wu.writerow(['placement', 'class', 'unit', 'layer'])
             for r in rs:
                 C = r['cells']; cid = config_id(r['placement'], r['controller']); sh = layer_shares(r['alloc'], C)
+                for c, where in r.get('units', {}).items():
+                    for u, l in enumerate(where): wu.writerow([cid, c, u, l])
                 for c in CLASSES:
                     if r['placement'] == 'interleaved':
                         wp.writerow([cid, c, 0, '*'])                  # identity: the stock address interleaving, an even split
@@ -534,6 +606,7 @@ def write_stack3d(results, P, out, gpgpusim_config=''):
                     wr.writerow([cid, l, '%.4f' % (base / s_rate), '%.4f' % (base / r_rate)])
                 cb = {c: r['traffic'][c]['stored_GB'] * 1e9 for c in CLASSES}
                 info['configs'][cid] = {'placement': r['placement'], 'controller': r['controller'],
+                                        'placement_units': sorted(c for c, w in r.get('units', {}).items() if w),
                                         'class_bytes': ','.join('%s=%.0f' % (c, cb[c]) for c in CLASSES),
                                         'refresh_W_per_layer': [round(float(x), 6) for x in r['refresh_W']],
                                         'dram_W_per_layer_without_refresh': [round(float(x), 6) for x in r['access_W']],
@@ -553,6 +626,7 @@ def write_stack3d(results, P, out, gpgpusim_config=''):
                     '--placement %s/placement.csv --placement-id ID --refresh %s/refresh_per_layer.csv --controller ID '
                     '--class-bytes <class_bytes of ID> --layer-capacity %.0f --n-layers %d --unused-rows %s --tRFC-ns %g --out <run_inputs>\n'
                     % (d, d, cap_b, info['n_layers'], info['unused_rows'], info['tRFC_ns']))
+            f.write('#   for an ID with placement_units in args.json (a *_random placement) add: --placement-units %s/placement_units.csv\n' % d)
             f.write('python3 stack3d/power/power_model.py run --run-dir <RUN> --out <POWER> --params <the --power-params used here> --n-layers %d '
                     '--placement %s/placement.csv --placement-id ID --refresh %s/refresh_per_layer.csv --controller ID --class-bytes <class_bytes of ID>%s\n'
                     % (info['n_layers'], d, d, ' --gpgpusim-config %s' % info['gpgpusim_config'] if gpgpusim_config else ''))
@@ -586,13 +660,17 @@ def for_design(P, cases, N, gpgpusim_config):
     return Q, [c if c.class_W is None else Case(c.name, c.compute_W, c.sram_W, bg, c.class_W) for c in cases]
 
 
+def seeds_of(a):
+    return [int(x) for x in a.seeds.split(',')] if a.seeds else []
+
+
 def cmd_steady(a):
     P = load_params(a.params, a.power_params)
     traffic, run = inputs(a, P)
     phases = a.phases.split(',') if a.phases else None
     cases = cases_from_run(run, phases) if run else [Case(n, c, s, dram_W=d) for n, c, s, d in read_power_cases(a.power)]
     files = designs(a.net, a.only)
-    pls = PLACEMENTS if a.placements == 'all' else a.placements.split(',')
+    pls = with_seeds(PLACEMENTS if a.placements == 'all' else a.placements.split(','), seeds_of(a))
     cts = CONTROLLERS if a.controllers == 'all' else a.controllers.split(',')
     res = []; skipped = []; t0 = time.time()
     for f in files:
@@ -625,13 +703,16 @@ def cmd_loop(a):
     phases = workload_from_run(run) if run else [(n, s, Case(n, c, sr, dram_W=d)) for n, s, c, sr, d in read_workload(a.workload)]
     P, cs = for_design(P, [ph[2] for ph in phases], m.N, a.gpgpusim_config)
     phases = [(ph[0], ph[1], c) for ph, c in zip(phases, cs)]
-    pls = PLACEMENTS if a.placement == 'all' else a.placement.split(',')
+    pls = with_seeds(PLACEMENTS if a.placement == 'all' else a.placement.split(','), seeds_of(a))
     cts = CONTROLLERS if a.controller == 'all' else a.controller.split(',')
     os.makedirs(a.out, exist_ok=True); summ = []
     for pl in pls:
         for ct in cts:
             t0 = time.time()
-            r = run_loop(m, P, traffic, phases, pl, ct, a.regions, dt=a.dt, duration=a.duration)
+            try:
+                r = run_loop(m, P, traffic, phases, pl, ct, a.regions, dt=a.dt, duration=a.duration)
+            except ValueError as e:                  # e.g. a random placement without the number of pieces, or data that does not fit
+                print('%-24s %-20s skipped: %s' % (pl, ct, e)); continue
             N = r['cells'].N
             with open(os.path.join(a.out, 'timeseries_%s_%s.csv' % (pl, ct)), 'w', newline='') as fh:
                 w = csv.writer(fh)
@@ -662,6 +743,8 @@ def main(argv=None):
         p.add_argument('--gpgpusim-config', default='', help='the simulator config of step 9: channels per die = its -gpgpu_n_mem / dies '
                        '(as power_model.py --gpgpusim-config); default channels_per_layer from the power parameters (8)')
         p.add_argument('--out', required=True); p.add_argument('--regions', default='hotcool', help='die regions: hotcool, die, or tilesK')
+        p.add_argument('--seeds', default='', help='run every *_random placement once per seed, e.g. 0,1,2,3,4, as name_s<seed> '
+                       '(default: once, with placement.random_seed)')
 
     p = sub.add_parser('steady'); common(p)
     p.add_argument('--net', required=True, help='step 2 net folder or one .npz'); p.add_argument('--only', default='', help='regex on design file names')

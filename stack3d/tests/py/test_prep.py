@@ -109,6 +109,59 @@ def test_unused_rows_relaxed(files):
     assert f[2] == pytest.approx(3e9 / 4e9)
 
 
+def test_placement_units(files, tmp_path):
+    """A class placed piece by piece: every tensor whole on the layer of its piece, in model order of the names."""
+    names = ["kv.model.layers.%d.self_attn.attn" % i for i in (0, 1, 2, 10)]       # layer 10 sorts after layer 2
+    rows, addr = ["start_hex,end_hex,class,tensor_name", "7f0000000000,7f0000100000,weights,w0"], 0x7f0000100000
+    for rep in range(2):                                                           # two address ranges per tensor, out of order
+        for n in reversed(names):
+            rows.append("%x,%x,local_kv,%s" % (addr, addr + 0x1000, n)); addr += 0x2000
+    rows.append("%x,%x,global_kv,kv.model.layers.5.self_attn.attn" % (addr, addr + 0x1000))
+    open(files["ranges.csv"], "w").write("\n".join(rows) + "\n")
+    open(files["placement.csv"], "a").write("R,weights,0,*\nR,global_kv,0,1.0\n"
+                                            "R,local_kv,0,0.25\nR,local_kv,2,0.5\nR,local_kv,3,0.25\n")
+    units = tmp_path / "placement_units.csv"
+    units.write_text("placement,class,unit,layer\nR,local_kv,0,2\nR,local_kv,1,0\nR,local_kv,2,3\nR,local_kv,3,2\n"
+                     "X,local_kv,0,1\n")
+    run(files, "--placement-id", "R", "--placement-units", str(units))
+    want = {names[0]: "0 0 1 0", names[1]: "1 0 0 0", names[2]: "0 0 0 1", names[3]: "0 0 1 0"}
+    seen = 0
+    for l in read(files, "stack3d_placement.map").splitlines():
+        x = l.split()
+        if l.startswith("#"):
+            continue
+        if x[2] == "local_kv":
+            name = [r for r in rows if r.split(",")[0] == x[0][2:]][0].split(",")[3]
+            assert " ".join(x[3:]) == want[name], l
+            seen += 1
+        elif x[2] == "global_kv":
+            assert x[3:] == ["1", "0", "0", "0"]                                   # not in the units file: its class shares
+        elif x[2] == "weights":
+            assert x[3:] == ["*"]
+    assert seen == 8
+    assert "-stack3d_placement_file stack3d_placement.map" in read(files, "stack3d.config")
+    # refresh fractions still come from the class shares: local KV 0.25 / 0 / 0.5 / 0.25 of 2e9 B, global KV on layer 0
+    run(files, "--placement-id", "R", "--placement-units", str(units), "--refresh", files["refresh.csv"],
+        "--controller", "per-layer-relaxed", "--class-bytes", "weights=4e9,local_kv=2e9,global_kv=1e9", "--layer-capacity", "4e9")
+    f = [float(l.split()[3]) for l in read(files, "stack3d_refresh.cfg").splitlines() if not l.startswith("#")]
+    assert f == pytest.approx([1.5e9 / 4e9, 0.0, 1e9 / 4e9, 0.5e9 / 4e9])
+    # a placement with no rows in the units file is written from its class shares, as without the option
+    run(files, "--placement-id", "F", "--placement-units", str(units))
+    assert all(l.split()[3:] == ["1", "0", "0", "0"] for l in read(files, "stack3d_placement.map").splitlines() if " local_kv " in l)
+    # a spread piece (-1) falls back to the class shares
+    units.write_text("placement,class,unit,layer\nR,local_kv,0,2\nR,local_kv,1,-1\nR,local_kv,2,3\nR,local_kv,3,2\n")
+    run(files, "--placement-id", "R", "--placement-units", str(units))
+    assert sum(l.split()[3:] == ["0.25", "0", "0.5", "0.25"] for l in read(files, "stack3d_placement.map").splitlines()) == 2
+    for bad, msg in (("placement,class,unit,layer\nR,local_kv,0,2\nR,local_kv,1,0\nR,local_kv,2,3\n", "4 tensors"),          # a piece short
+                     ("placement,class,unit,layer\nR,local_kv,0,2\nR,local_kv,1,0\nR,local_kv,2,3\nR,local_kv,3,3\n", "add up"),  # not placement.csv's shares
+                     ("placement,class,unit,layer\nR,local_kv,0,2\nR,local_kv,0,0\n", "twice"),
+                     ("placement,class,unit,layer\nR,local_kv,0,2\nR,local_kv,2,0\n", "numbered"),
+                     ("placement,class,unit,layer\nR,local_kv,0,4\n", "out of range")):
+        units.write_text(bad)
+        with pytest.raises(prep.PrepError, match=msg):
+            run(files, "--placement-id", "R", "--placement-units", str(units))
+
+
 # P3
 def test_controller_without_relaxed(files):
     run(files, "--placement-id", "F", "--refresh", files["refresh.csv"],
