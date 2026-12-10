@@ -54,11 +54,12 @@ DEFAULTS = {
     },
 }
 CLASSES = ('weights', 'local_kv', 'global_kv')
-PLACEMENTS = ('interleaved', 'global_kv_hot', 'local_kv_hot', 'all_kv_hot', 'weights_striped_kv_hot', 'kv_hot_regions')
+PLACEMENTS = ('interleaved', 'global_kv_hot', 'local_kv_hot', 'all_kv_hot', 'weights_striped_kv_hot', 'kv_hot_regions',
+              'all_kv_cool', 'global_kv_cool', 'local_kv_cool')     # _cool: the same, filled coolest-first (negative controls)
 CONTROLLERS = ('stack_wide', 'per_layer', 'per_layer_relaxed', 'per_region', 'per_region_relaxed')
 LETTER = {('interleaved', 'stack_wide'): 'A', ('interleaved', 'per_layer'): 'B', ('global_kv_hot', 'per_layer_relaxed'): 'C',
           ('local_kv_hot', 'per_layer_relaxed'): 'D', ('all_kv_hot', 'per_layer_relaxed'): 'E', ('weights_striped_kv_hot', 'per_layer_relaxed'): 'F',
-          ('kv_hot_regions', 'per_region_relaxed'): 'G'}
+          ('kv_hot_regions', 'per_region_relaxed'): 'G', ('all_kv_cool', 'per_layer_relaxed'): 'H'}
 BITS_PER_GB = 8e9
 
 
@@ -261,13 +262,13 @@ def make_placement(name, cells, traffic, t_cell, P, granularity='layer'):
     if name == 'interleaved':
         share = cells.cap / cells.cap.sum()
         for c in CLASSES: put(c, size[c] * share)
-    elif name in ('global_kv_hot', 'local_kv_hot'):
-        hot = name[:-4]
-        put(hot, _fill_ordered(size[hot], free, groups))
+    elif name in ('global_kv_hot', 'local_kv_hot', 'global_kv_cool', 'local_kv_cool'):
+        hot, order = name.rsplit('_', 1)
+        put(hot, _fill_ordered(size[hot], free, groups if order == 'hot' else groups[::-1]))
         rest = [c for c in CLASSES if c != hot]; f0 = free.copy(); tot = sum(size[c] for c in rest)
         for c in rest: put(c, _fill_uniform(size[c], f0) if tot > 0 else np.zeros(cells.n))
-    elif name == 'all_kv_hot':
-        for c in prio: put(c, _fill_ordered(size[c], free, groups))
+    elif name in ('all_kv_hot', 'all_kv_cool'):
+        for c in prio: put(c, _fill_ordered(size[c], free, groups if name.endswith('_hot') else groups[::-1]))
         put('weights', _fill_uniform(size['weights'], free))
     elif name == 'weights_striped_kv_hot':
         w = np.zeros(cells.n); per = size['weights'] / cells.N; spill = 0.0

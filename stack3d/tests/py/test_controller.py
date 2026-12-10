@@ -260,6 +260,11 @@ def test_hot_placements_really_use_the_hottest_cells():
     assert close(kv[np.argmax(tl)], 6.5)
     a = C.make_placement('all_kv_hot', cells, TRAFFIC, t, P0, 'region')
     assert close((a['local_kv'] + a['global_kv'])[np.argmax(t)], 6.5)                      # region granularity: the single hottest cell (11.2 GB) holds it
+    a = C.make_placement('all_kv_cool', cells, TRAFFIC, t, P0, 'layer')
+    assert close(cells.per_layer(a['local_kv'] + a['global_kv'])[np.argmin(tl)], 6.5)      # _cool: the same, in the coolest layer
+    a = C.make_placement('global_kv_cool', cells, TRAFFIC, t, P0, 'layer'); g = cells.per_layer(a['global_kv'])
+    loc = cells.per_layer(a['local_kv'])                                                   # local KV spread over every layer, in proportion to free space
+    assert close(g[np.argmin(tl)], TRAFFIC['global_kv']['stored_GB']) and (loc > 0).all() and loc[np.argmin(tl)] < loc.max() and close(loc.sum(), TRAFFIC['local_kv']['stored_GB'])
     a = C.make_placement('weights_striped_kv_hot', cells, TRAFFIC, t, P0, 'layer')
     assert np.allclose(cells.per_layer(a['weights']), 5.2 / m.N)                           # weights: the same amount in every layer
     a = C.make_placement('kv_hot_regions', cells, TRAFFIC, t, P0)
@@ -443,7 +448,7 @@ def test_output_files_are_consistent():
         for c, gb in (('weights', 5.2), ('local_kv', 3.25), ('global_kv', 3.25)):
             assert abs(sum(float(r['GB']) for r in G if r['class'] == c) - gb) < 1e-3 and abs(sum(float(r['share_of_class']) for r in G if r['class'] == c) - 1) < 1e-4
         if e['placement'] == 'interleaved' and e['controller'] == 'stack_wide': assert e['config'] == 'A' and abs(float(e['refresh_W_vs_A']) - 1) < 1e-9
-    assert {r['config'] for r in en} == {'', 'A', 'B', 'C', 'D', 'E', 'F', 'G'}
+    assert {r['config'] for r in en} == {''} | set(C.LETTER.values())
     rng = rd('error_rate_range'); assert len(rng) == 2 and all(float(r['rate_1']) < float(r['rate_6']) <= 0.5 for r in rng)
 
 
