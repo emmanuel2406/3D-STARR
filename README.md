@@ -732,6 +732,38 @@ score repeats exactly, the bits that differ after flipping equal the reported co
 dense rates), and a larger rate flips a superset. `test_quality.py` covers the flip math, the grid,
 the bootstrap and the lookup without a GPU.
 
+**Results (`starr-runs:/quality/grid1`, 2026-12-09).** All 49 cells × 3 seeds, 4 A100 containers,
+3.2 GPU-hours. Without flips: NLL 2.2564 (perplexity 9.55) on the 40 windows, MMLU 57.0%. Each
+cell shows the change against no flips, or `NaN k` when k items gave NaN; `*` = outside noise.
+
+| p_local \ p_global | 0 | 3.8e-10 | 1.8e-8 | 8.0e-7 | ≥ 3.7e-5 |
+|---|---|---|---|---|---|
+| **NLL** 0 | 0 | NaN 1/40 * | NaN 34/40 * | NaN 40/40 * | NaN 40/40 * |
+| 5.7e-10 | +0.0050 * | NaN 1/40 * | NaN 34/40 * | NaN 40/40 * | NaN 40/40 * |
+| 1.4e-8 | NaN 13/40 * | NaN 13/40 * | NaN 35/40 * | NaN 40/40 * | NaN 40/40 * |
+| ≥ 3.3e-7 | NaN 40/40 * | NaN 40/40 * | NaN 40/40 * | NaN 40/40 * | NaN 40/40 * |
+| **MMLU** 0 | 0 | −0.0007 | NaN 79/500 * | NaN 495/500 * | NaN 500/500 * |
+| 5.7e-10 | NaN 3/500 * | NaN 3/500 * | NaN 80/500 * | NaN 495/500 * | NaN 500/500 * |
+| 1.4e-8 | NaN 59/500 * | NaN 59/500 * | NaN 125/500 * | NaN 495/500 * | NaN 500/500 * |
+| 3.3e-7 | NaN 443/500 * | NaN 443/500 * | NaN 448/500 * | NaN 498/500 * | NaN 500/500 * |
+| ≥ 7.8e-6 | NaN 500/500 * | NaN 500/500 * | NaN 500/500 * | NaN 500/500 * | NaN 500/500 * |
+
+- **bf16 KV does not degrade gracefully; it fails.** 1.1% of flips (112,157 of 10.1 million in
+  the cells below 1e6 flips) make a K or V value inf or NaN, and one such value turns every
+  later token of that item into NaN through the attention softmax. The items that go NaN are
+  the items that received at least one non-finite value. Flips that stay finite are mostly
+  harmless: (0, 3.8e-10) moves MMLU accuracy by −0.0007, within noise, although −log P(answer)
+  moves by +0.0009, which is outside it.
+- **No grid point above zero passes on NLL.** Every non-zero cell is outside noise, from
+  5.7e-10 (about 1 flip per window) upward. So any configuration step 6 gives a non-zero KV
+  rate fails at bf16. Example: `N12_kz3_h10000` config C (1.1e-9 local, 4.0e-8 global) rounds
+  up to (1.4e-8, 8.0e-7): every item NaN. Configurations with rate 0 pass: on both calibration
+  runs about 89% of the KV rates of configurations that keep up are 0 (for example every
+  configuration of `N04_kz10_h10000`), at every stack height.
+- The chance that an item fails is about 1 − exp(−0.011 · bits · p): for a 6,144-token
+  context (4.3e9 KV bits) that is 50% at p ≈ 1.5e-8. Below the grid, step 10 can use that
+  expression instead of the lookup.
+
 What it does not model:
 - Flips land once, evenly over the stored KV. Eq 6 is an average per bit read, and the bits really
   at risk are those of KV that sat idle between turns.
