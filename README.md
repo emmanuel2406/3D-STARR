@@ -221,6 +221,9 @@ What is there now:
 | `starr-traces:/trace_b1_c512_modal` | the batch 1 trace repeated on Modal (A100-SXM4-80GB) |
 | `starr-runs:/cal_modal` | the calibration repeated on Modal (A100 80GB PCIe): runs, fit, power |
 | `starr-traces:/trace_gemma3_270m_b1_c2048` | Gemma 3 270M decode step, batch 1, context 2048, made on Modal (A100) |
+| `starr-runs:/dry/gemma3_270m_b1_c2048` | its dry run: ranges and byte counts (local KV read 4x, global 1x) |
+| `starr-runs:/cal_gemma3_270m` | step 4a + 5 for Gemma 3 270M on Modal (A100-SXM4-80GB), same workloads as `cal_modal`: runs, fit, power. The fit is weak (R² 0.80, GPU at 73–104 W against 70 W idle): the model is launch-bound, so prefer the Gemma 2 fit |
+| `starr-hf:/hub/models--google--gemma-3-270m-it` | Gemma 3 270M weights (`model_fetch`) |
 | `starr-runs:/thermal/sweep` | step 2, all 392 designs, made on Modal: `net/` (the design files, 200 MB), `index.csv`, `layer_temps.csv`, `figs/` |
 | `starr-runs:/thermal/validation` | step 3 checked against MFIT: `validation.json`, MFIT's transient runs, `figs/` |
 | `starr-runs:/controller/cal3_chat`, `/controller/cal3_prefill` | steps 5 + 3 + 6 on the two FASRC calibration serving runs, all designs: `power_interleaved/`, `run_summary/`, `step3_tables/`, `steady/`, and the closed loop in `loop/N04_kz10_h10000` and `loop/N12_kz3_h10000` |
