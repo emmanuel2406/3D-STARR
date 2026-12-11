@@ -1,0 +1,168 @@
+# Patched Accel-Sim: build, run, collect
+
+How to build and use the simulator for workflow steps 8 and 9. The design, the code changes and the validation are in [accel-sim-patch.md](accel-sim-patch.md).
+
+## What was changed, and why
+
+
+We extended Accel-Sim so its memory behaves like a 3D DRAM stack whose layers (or HBM stacks)
+refresh at different rates, and so LLM tensors can be placed on chosen layers. The full design,
+tests and results are in [accel-sim-patch.md](accel-sim-patch.md); the code is under `stack3d/`.
+
+What we changed, and why:
+
+- **Per-layer DRAM refresh (GPGPU-Sim).** Stock GPGPU-Sim does not model refresh at all. We
+  added refresh that blocks banks for tRFC every tREFI, with each channel group (one DRAM layer
+  or HBM stack) on its own interval, plus separate rates for strong rows and relaxed (KV) rows.
+  This lets the bandwidth lost to refresh emerge from the simulation instead of being assumed.
+- **Tensor placement (Accel-Sim trace front end).** CUDA hides which physical memory a tensor
+  lives in. We added a small simulated page table that moves each tensor's addresses onto the
+  layers its placement asks for. It works by choosing physical addresses that the unmodified
+  address decoder already maps to those layers. That keeps the L2 cache and DRAM consistent;
+  forcing the channel inside the decoder would cause false L2 cache hits.
+- **Minimal upstream changes.** New logic is in new files. The upstream code only gets a few
+  one-line hooks (about 20 lines in GPGPU-Sim, kept as a patch applied to a pinned commit, and
+  about 50 in Accel-Sim). With both features off, the simulator is cycle-for-cycle identical to
+  stock, which the tests check.
+- **Simple simulator, smart scripts.** The simulator only reads refresh intervals in DRAM cycles
+  and per-tensor layer shares. Temperature to tREFI (Eq 1), the relaxed-row fraction and the unit
+  conversion live in Python (`stack3d/tools/`), so changing the model never needs a rebuild.
+- **Energy and temperature outside Accel-Sim.** Accel-Sim's power model is not calibrated for
+  recent GPUs, has no refresh energy and has no thermal model. So refresh and DRAM energy are
+  computed from the simulator's counters, and temperature is meant to come from MFIT.
+- **Faster runs.** Accel-Sim runs on one core. `run_trace.py --layer-simulation` simulates one
+  layer of each type and scales the results. `--parallel-kernels` runs each kernel as its own
+  process, and is only allowed after a validation run shows the error is within 1%.
+- **H100/H200 configs need two overrides** (`-gpgpu_simple_dram_model 0
+  -gpgpu_n_chiplet_partition 1`). Their default fixed-latency DRAM model would ignore refresh, and
+  their chiplet setting makes an address's channel depend on which SM reads it, so placement
+  would be undefined.
+
+
+## Usage
+
+All paths are relative to the repo root. Builds, traces and run outputs live **outside** the
+repo, in `../3D-STARR-build/` and `../3D-STARR-traces/`, so nothing large is committed.
+
+### 1. Environment
+
+Linux with GCC ≥ 9 (C++17), CMake ≥ 3.17, a CUDA toolkit (headers only; no GPU is needed to
+simulate), `bison`, `flex`, `zlib`, `zstd` and Python ≥ 3.9. On Harvard FASRC:
+
+```bash
+module load gcc/12.2.0-fasrc01 cmake/3.31.6-fasrc01 cuda/12.4.1-fasrc01
+```
+
+`build.sh` loads these modules when they exist and otherwise uses what is on your `PATH`
+(`CUDA_INSTALL_PATH` defaults to the directory of `nvcc`). The simulator binaries need the same
+GCC at run time (GLIBCXX ≥ 3.4.29). Accel-Sim is **CPU-only**; a full-layer run needs about
+8–16 GB of RAM, so run several at once through a batch scheduler.
+
+### 2. Build the simulator
+
+```bash
+stack3d/scripts/build.sh patched          # Accel-Sim + GPGPU-Sim with the stack3d patch
+stack3d/scripts/build.sh stock            # unmodified copy, only needed for identity tests
+INCREMENTAL=1 stack3d/scripts/build.sh patched   # fast rebuild after editing code
+```
+
+`build.sh` clones GPGPU-Sim at the pinned commit, adds `stack3d/gpgpu-sim/src/*` and applies
+`stack3d/gpgpu-sim/hooks.patch`. The binary ends up in
+`../3D-STARR-build/patched/accel-sim-framework/gpu-simulator/bin/release/accel-sim.out`.
+
+### 3. Get traces
+
+Pre-collected Accel-Sim traces (H200 only in release v2.0.1):
+
+```bash
+python3 accel-sim-framework/get-accel-sim-traces.py -l                       # list sets
+python3 accel-sim-framework/get-accel-sim-traces.py \
+    -a H200/inference_llama_3.1_8b.sh/256_255_1 -d ../3D-STARR-traces
+```
+
+Note that `256_255_1` is a ~256-token **prefill**, not decode. For your own model (e.g. Gemma 2
+2B decode), trace with Accel-Sim's NVBit tracer (`accel-sim-framework/util/tracer_nvbit/`) on an
+A100, H100 or H200, and limit tracing to one step with `DYNAMIC_KERNEL_RANGE`. Dump each tensor's
+address range (`ranges.csv`) **from the same process** you trace, because addresses change between
+runs. Blackwell GPUs cannot be simulated: Accel-Sim has no config for them.
+
+### 4. Prepare inputs
+
+From the workflow's step-4 and step-6 files:
+
+```bash
+python3 stack3d/tools/stack3d_prep.py \
+    --gpgpusim-config path/to/gpgpusim.config \
+    --ranges ranges.csv --placement placement.csv --placement-id B \
+    --refresh refresh_per_layer.csv --controller per-layer-relaxed \
+    --class-bytes weights=5.2e9,local_kv=1e9,global_kv=2e9 --layer-capacity 4e9 \
+    --n-layers 4 --h100-overrides --out run_inputs/
+```
+
+This writes `stack3d_placement.map`, `stack3d_refresh.cfg` (Eq 1 intervals in DRAM cycles) and
+`stack3d.config` (option lines). For a step 6 random placement add
+`--placement-units placement_units.csv`: every tensor of that class then goes whole to the layer
+of its piece (piece k = the class's k-th tensor name in model order) instead of being split by
+the class shares. Without a real `ranges.csv`, a test-only one can be derived
+from a trace:
+
+```bash
+python3 stack3d/tools/make_variant_traces.py ranges <trace_dir> --out ranges.csv
+```
+
+### 5. Run a simulation
+
+```bash
+python3 stack3d/tools/run_trace.py run --trace-dir <trace_dir> --name my_run \
+    --config SM90_H200 \
+    --opt "-gpgpu_simple_dram_model 0" --opt "-gpgpu_n_chiplet_partition 1" \
+    --opt "-stack3d_n_layers 4" --opt "-stack3d_refresh_mode 1" \
+    --opt "-stack3d_refresh_file stack3d_refresh.cfg" --opt "-stack3d_tRFC 870" \
+    --opt "-stack3d_placement_file stack3d_placement.map" \
+    --file stack3d_refresh.cfg=run_inputs/stack3d_refresh.cfg \
+    --file stack3d_placement.map=run_inputs/stack3d_placement.map \
+    --layer-simulation --layer-classes 2 -j 8
+```
+
+- `--layer-simulation` simulates one layer per layer type and scales; `--layer-classes 2` is for
+  Gemma 2's alternating local/global layers. Drop both to simulate every layer.
+  **For traces made by `trace_decode.sh`, use `--layer-simulation` without `--layer-classes`:**
+  local and global layers launch different kernels there, so the tool finds a local + global
+  pair as its repeating block (13 repeats) and `--layer-classes 2` stops with "13 layers are
+  not divisible into 2 classes". Check with `run_trace.py plan --trace-dir <dir> --layer-simulation`.
+- `--parallel-kernels` runs each kernel separately. It is refused until
+  `run_trace.py validate` passes for that trace (it failed on prefill, so prefer sequential).
+- Output: `../3D-STARR-build/runs/my_run/aggregate.log`, in the simulator's own stats format.
+
+Main simulator options:
+
+| Option | Meaning |
+|---|---|
+| `-stack3d_n_layers N` | number of refresh domains (DRAM layers or HBM stacks); 0 = off |
+| `-stack3d_layer_map` | `block`, `interleave`, or one layer id per channel |
+| `-stack3d_refresh_mode` | 0 off, 1 all-bank REF, 2 per-bank REF |
+| `-stack3d_refresh_file` | per layer: `trefi_strong trefi_relaxed relaxed_frac` (DRAM cycles) |
+| `-stack3d_tRFC`, `-stack3d_tRFCpb` | refresh cycle time in DRAM cycles |
+| `-stack3d_placement_file` | tensor ranges → layer shares (`*` = leave in place) |
+
+### 6. Collect results
+
+```bash
+python3 stack3d/tools/collect_results.py ../3D-STARR-build/runs/*/aggregate.log \
+    --n-layers 4 --dram-mhz 3106 --csv results.csv
+```
+
+This gives cycles, DRAM bytes per layer, measured refresh busy fraction (ρ), refresh counts and
+DRAM energy per layer, including refresh energy (Eq 5). The per-layer power column (`P_L*_W`) is
+what to feed MFIT for temperatures.
+
+### 7. Ready-made experiment and tests
+
+```bash
+python3 stack3d/experiments/hbm_stacks.py --list    # per-HBM-stack refresh scenarios
+sbatch -p <partition> -A <account> stack3d/scripts/packed_runs.sbatch   # 15 CPUs, 180G: tests + scenarios
+stack3d/scripts/run_tests.sh 0                      # unit tests, seconds
+stack3d/scripts/run_tests.sh 1                      # simulator tests, ~2 h (needs both builds + traces)
+```
+
+Saved results from the first run are in `stack3d/experiments/results/hbm_stacks_2026-11-30/`.

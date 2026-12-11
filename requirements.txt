@@ -1,0 +1,10 @@
+# Python packages for the 3D-STARR analysis tools and tests (steps 2, 3, 5, 6, 9 and 10).
+# The simulator itself is C++ (see docs/simulator.md). Steps 4 and 7 run a real model and
+# need a GPU environment with vLLM / PyTorch + transformers: see docs/workload.md and
+# docs/quality.md (or stack3d/modal_app/conda-linux-64.lock for the exact environment).
+numpy
+scipy
+pyyaml
+matplotlib
+pytest
+pytest-xdist
