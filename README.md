@@ -617,7 +617,6 @@ then reports refresh power (Eq 5), bandwidth lost (Eq 2, Eq 4) and bit-error rat
 | E | `all_kv_hot` | `per_layer_relaxed` |
 | F | `weights_striped_kv_hot` | `per_layer_relaxed` |
 | G | `kv_hot_regions` | `per_region_relaxed`: per region of each die |
-| H | `all_kv_cool` | `per_layer_relaxed`: the opposite of E, KV on the coolest dies (negative control) |
 
 All 9 × 5 combinations are solved; the other pairs are named `placement+controller`.
 
