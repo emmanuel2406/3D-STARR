@@ -128,6 +128,27 @@ shows the change against no flips, or `NaN k` when k items gave NaN; `*` = outsi
   context (4.3e9 KV bits) that is 50% at p ≈ 1.5e-8. Below the grid, step 10 can use that
   expression instead of the lookup.
 
+## Step 7 from the step 6 rates (cases)
+
+Instead of a grid, `cases` tests each configuration at exactly the rates step 6 gives it
+(`error_rates.csv`, feasible rows only, ×1 and ×10 pessimism), and `run --ecc 64` models a
+single-error-correcting code over 64-bit words: a word with one flipped bit is corrected on
+read, only words with two or more flips reach the model. Without `--ecc` the raw model runs
+as before.
+
+```bash
+python3 stack3d/quality/quality_grid.py cases --step6 STEADY_CHAT/ \
+    --designs '^(N04_kz1p5_h5000|N08_kz3_h10000)$' --phases decode --configs C,D,E,F,G --out q/
+modal run --detach stack3d/modal_app/starr.py::quality --name NAME --args "--ecc 64"   # or without
+```
+
+`quality_grid.csv` then carries a `cases` column naming the configuration(s) of each cell.
+
+**Results, Gemma 3 270M (2026-12-11).** The full run (40 windows, 500 MMLU questions, 3 seeds; C–G and the
+five step 9 placements with per-die rates and relaxed KV, on `N04_kz1p5_h5000` at 111 °C and `N08_kz3_h10000`
+at 100 °C, with and without 64-bit ECC) is in
+[`stack3d/quality/results/gemma3_270m_2026-12-11/`](../stack3d/quality/results/gemma3_270m_2026-12-11/README.md).
+
 What it does not model:
 - Flips land once, evenly over the stored KV. Eq 6 is an average per bit read, and the bits really
   at risk are those of KV that sat idle between turns.
