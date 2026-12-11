@@ -1,7 +1,7 @@
 # Accel-Sim patch: per-layer refresh and tensor placement for a 3D DRAM stack
 
 Design for **step 8 ("Rebuild Accel-Sim, once")** of
-[`docs/per_layer_refresh_workflow_v2.pdf`](docs/per_layer_refresh_workflow_v2.pdf),
+[`per_layer_refresh_workflow_v2.pdf`](per_layer_refresh_workflow_v2.pdf),
 plus the tests that show it works before step 9 (the 18 placement × controller runs).
 
 Status: **implemented on branch `accel-sim-patch`** (see §14 for what was built, where it
@@ -906,7 +906,7 @@ ones for an LLM-decode memory study:
 
 ```bash
 cd 3D-STARR/accel-sim-framework
-python3 get-accel-sim-traces.py -a H200/inference_llama_3.1_8b.sh/256_255_1 -d /n/netscratch/kdbrantley_lab/Lab/erassou/scrap/3D-STARR/hw_run
+python3 get-accel-sim-traces.py -a H200/inference_llama_3.1_8b.sh/256_255_1 -d ../3D-STARR-traces
 ```
 
 Download to netscratch, not to the repo, and don't commit traces. Netscratch scrubs files,
