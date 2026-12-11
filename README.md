@@ -1,5 +1,7 @@
 # 3D-STARR: 3D-Selective Temperature Aware Refresh Rate for LLM inference memory
 
+A project by Emmanuel Rassou, Tarun Sasirekha, and Heorhii Ambartsumov.
+
 3D-STARR studies DRAM refresh in **3D DRAM-on-logic stacks** that serve LLM inference. In such a
 stack the DRAM die right above the logic die runs much hotter than the dies further up, and hot
 DRAM must refresh more often. Today's controllers set **one refresh rate for the whole stack**,
