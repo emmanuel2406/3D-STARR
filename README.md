@@ -149,7 +149,8 @@ through a batch scheduler (`stack3d/scripts/*.sbatch`) or Modal ([docs/modal.md]
 ├── accel-sim-framework/         Accel-Sim (vendored) with the placement front end
 ├── MFIT/                        MFIT thermal simulator (vendored)
 ├── docs/                        guides per step, simulator design, workflow, figures
-└── requirements.txt
+├── requirements.txt
+└── LICENSE                      BSD 2-Clause (3D-STARR code)
 ```
 
 ## Documentation
@@ -172,6 +173,10 @@ through a batch scheduler (`stack3d/scripts/*.sbatch`) or Modal ([docs/modal.md]
 stack3d/scripts/run_tests.sh 0     # C++ core + Python tools (about a minute)
 stack3d/scripts/run_tests.sh 1     # simulator tests against stock Accel-Sim (~2 h; needs both builds and a trace)
 ```
+
+## License
+
+3D-STARR's own code is released under the [BSD 2-Clause License](LICENSE).
 
 ## Third-party code
 
