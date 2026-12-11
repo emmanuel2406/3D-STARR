@@ -1,0 +1,57 @@
+{
+ "model": "google/gemma-3-270m-it",
+ "model_revision": null,
+ "transformers": "5.24.1",
+ "torch": "2.13.0",
+ "gpu": "NVIDIA A100-SXM4-80GB",
+ "attn": "eager",
+ "context": 6144,
+ "cont": 512,
+ "n_windows": 40,
+ "n_mmlu": 500,
+ "layer_classes": [
+  "local_kv",
+  "local_kv",
+  "local_kv",
+  "local_kv",
+  "local_kv",
+  "global_kv",
+  "local_kv",
+  "local_kv",
+  "local_kv",
+  "local_kv",
+  "local_kv",
+  "global_kv",
+  "local_kv",
+  "local_kv",
+  "local_kv",
+  "local_kv",
+  "local_kv",
+  "global_kv"
+ ],
+ "dense_p": 0.0001,
+ "data": {
+  "wikitext103_test.txt": {
+   "repo": "Salesforce/wikitext",
+   "file": "wikitext-103-raw-v1/test-00000-of-00001.parquet",
+   "parquet_sha256": "5f1bea067869d04849c0f975a2b29c4ff47d867f484f5010ea5e861eab246d91",
+   "chars": 1285622,
+   "sha256": "bbf94c53a05abe9ee670d3b6343608095822c85e26de37c70b24fc571964574a"
+  },
+  "mmlu_test.jsonl": {
+   "repo": "cais/mmlu",
+   "file": "all/test-00000-of-00001.parquet",
+   "parquet_sha256": "74a41822ce7d3def56e1682f958469c04642a5336a5ce912fa375fdb90fb25d7",
+   "rows": 14042,
+   "sha256": "dd7958b451829999f626f8fe5c150876e2941e4a3e6886c834dd4b3727cb2500"
+  },
+  "mmlu_dev.jsonl": {
+   "repo": "cais/mmlu",
+   "file": "all/dev-00000-of-00001.parquet",
+   "parquet_sha256": "2b19bde1ed8ca6b482fb283abc90e8e0d9d228947029c0b91795d64b28b3bc3f",
+   "rows": 285,
+   "sha256": "66cb10a0e8715de95af1853bd92186df78c7477d06fd5fa073bac9c05b85efc1"
+  }
+ },
+ "ecc_word_bits": 0
+}
